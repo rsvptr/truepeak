@@ -10,22 +10,18 @@ import type { AnalysisJob, TargetPreset } from "@/types/audio";
  * on light backgrounds.
  */
 
-/** Tone for a queue job's lifecycle status. */
+/**
+ * Forced colors drops a pressed toggle's fill, so it needs a system-colour
+ * indication of its own.
+ */
+export const FORCED_COLORS_PRESSED = "aria-pressed:forced-colors:border-[Highlight] aria-pressed:forced-colors:bg-[Highlight] aria-pressed:forced-colors:text-[HighlightText] aria-pressed:forced-colors:forced-color-adjust-none";
+
+/**
+ * Tone for a queue job's lifecycle status. Only a failure has a color: green and
+ * amber belong to the verdict beside it, and "Complete" says nothing about that.
+ */
 export function statusToneClass(status: AnalysisJob["status"]): string {
-  switch (status) {
-    case "complete":
-      return "tone-success";
-    case "failed":
-      return "tone-danger";
-    case "canceled":
-      return "tone-neutral";
-    case "analyzing":
-    case "decoding":
-    case "reading":
-      return "tone-warning";
-    default:
-      return "tone-neutral";
-  }
+  return status === "failed" ? "tone-danger" : "tone-neutral";
 }
 
 /** Tone for a target-compliance verdict. */

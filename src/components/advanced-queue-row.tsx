@@ -1,9 +1,10 @@
 "use client";
 
-import { memo } from "react";
+import { memo, type ReactNode } from "react";
 import { RefreshCcw, Square, Trash2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { MetricReading } from "@/components/metric-reading";
 import { Progress } from "@/components/ui/progress";
 import {
   formatDuration,
@@ -11,12 +12,13 @@ import {
   formatPeakDbtp,
   formatRelativeDb,
 } from "@/lib/format";
-import { describeJobBadges, getJobErrorDisplay, getViewOnlyHint } from "@/lib/job-ui";
+import { getShownGain, isTruePeakOverLimit } from "@/audio/compliance";
+import { describeJobBadges, getJobErrorDisplay } from "@/lib/job-ui";
 import { isActiveJob, isIssueJob, isPausedAnalysisJob } from "@/lib/session-selectors";
 import { cn } from "@/lib/utils";
 import type { AnalysisJob, AnalysisMode } from "@/types/audio";
 
-function AdvancedQueueMetric({ label, value }: { label: string; value: string }) {
+function AdvancedQueueMetric({ label, value }: { label: string; value: ReactNode }) {
   return (
     <div className="min-w-0 rounded-[14px] border border-[var(--line)]/60 bg-[var(--surface-0)]/46 px-3 py-2">
       <div className="text-[0.6875rem] uppercase tracking-[0.16em] text-[var(--muted)]">{label}</div>
@@ -66,7 +68,6 @@ export const AdvancedQueueRow = memo(function AdvancedQueueRow({
   const active = isActiveJob(job);
   const issue = isIssueJob(job);
   const paused = isPausedAnalysisJob(job);
-  const viewOnlyHint = getViewOnlyHint(job);
   const badgeOrder = new Map([
     ["status", 0],
     ["imported", 1],
@@ -91,7 +92,9 @@ export const AdvancedQueueRow = memo(function AdvancedQueueRow({
       data-selected={selected}
       aria-current={selected ? "true" : undefined}
     >
-      <div className="grid gap-3 p-3 lg:grid-cols-[minmax(0,1fr)_minmax(380px,0.9fr)_auto] lg:items-center">
+      {/* The last column always has room for three buttons, so a row with Retry
+          or Cancel keeps its readings in line with the others. */}
+      <div className="grid gap-3 p-3 lg:grid-cols-[minmax(0,1fr)_minmax(380px,1.05fr)_minmax(10.5rem,auto)] lg:items-center">
         <div className="flex min-w-0 items-start gap-3">
           <span
             className={cn(
@@ -118,27 +121,22 @@ export const AdvancedQueueRow = memo(function AdvancedQueueRow({
                 <Badge key={badge.key} className={badge.className}>{badge.label}</Badge>
               ))}
             </div>
-            {viewOnlyHint ? (
-              <p className="mt-2 max-w-xl text-xs leading-5 text-[var(--muted)]">{viewOnlyHint}</p>
-            ) : null}
           </div>
         </div>
 
-        <div className={cn("grid min-w-0 gap-2", analysisMode === "targeted" ? "grid-cols-2 sm:grid-cols-4" : "grid-cols-2 sm:grid-cols-3")}>
-          <AdvancedQueueMetric label="Integrated" value={job.result ? formatIntegratedLufs(job.result.metrics) : issue ? job.status === "failed" ? "Failed" : "Unavailable" : paused ? "Paused" : "Waiting"} />
-          <AdvancedQueueMetric label="True peak" value={job.result ? formatPeakDbtp(job.result.metrics.truePeakDbtp) : "n/a"} />
+        <div className={cn("grid min-w-0 gap-2", analysisMode === "targeted" ? "grid-cols-[repeat(2,minmax(min-content,1fr))] sm:grid-cols-4 lg:grid-cols-2 xl:grid-cols-[repeat(4,minmax(min-content,1fr))]" : "grid-cols-2 sm:grid-cols-3")}>
+          <AdvancedQueueMetric label="Integrated" value={job.result ? <MetricReading value={formatIntegratedLufs(job.result.metrics)} /> : issue ? job.status === "failed" ? "Failed" : "Unavailable" : paused ? "Paused" : "Waiting"} />
+          <AdvancedQueueMetric label="True peak" value={job.result ? <MetricReading value={formatPeakDbtp(job.result.metrics.truePeakDbtp)} overCeiling={analysisMode === "targeted" && isTruePeakOverLimit(job.result.metrics.truePeakDbtp, job.result.target)} /> : "n/a"} />
           {analysisMode === "targeted" ? (
-            <AdvancedQueueMetric label="Gain" value={job.result ? formatRelativeDb(job.result.metrics.targetDeltaDb) : "n/a"} />
+            <AdvancedQueueMetric label="Gain" value={job.result ? formatRelativeDb(getShownGain(job.result).targetDeltaDb) : "n/a"} />
           ) : null}
           <AdvancedQueueMetric label="Duration" value={job.result ? formatDuration(job.result.metadata.durationSeconds) : "n/a"} />
         </div>
 
         <div className="flex shrink-0 flex-wrap gap-1.5 lg:justify-end">
-          <Button type="button" size="sm" variant={selected ? "primary" : "secondary"} onClick={() => onOpenJob(job.id)} aria-label={`Inspect ${job.fileName}`}>
-            Inspect
-          </Button>
           {/* One element for Retry and Cancel, so Cancel turning into Retry
-              (or back) keeps the same focused node. */}
+              (or back) keeps the same focused node. First, so the other two
+              buttons stay put when it goes. */}
           {issue || active ? (
             <Button
               ref={keepRowActionFocus}
@@ -151,6 +149,9 @@ export const AdvancedQueueRow = memo(function AdvancedQueueRow({
               {issue ? <RefreshCcw className="h-4 w-4" aria-hidden="true" /> : <Square className="h-4 w-4" aria-hidden="true" />}
             </Button>
           ) : null}
+          <Button type="button" size="sm" variant={selected ? "primary" : "secondary"} onClick={() => onOpenJob(job.id)} aria-label={`Inspect ${job.fileName}`}>
+            Inspect
+          </Button>
           <Button type="button" size="sm" variant="ghost" onClick={() => onRemoveJob(job.id)} aria-label={`Remove ${job.fileName}`}>
             <Trash2 className="h-4 w-4" aria-hidden="true" />
           </Button>
@@ -175,7 +176,7 @@ export const AdvancedQueueRow = memo(function AdvancedQueueRow({
           {errorDisplay.detail ? (
             <details className="mt-2 rounded-[14px] border border-[var(--danger-line)] bg-[var(--danger-soft)] px-3 py-2 text-xs leading-5 text-[var(--ink)]/85">
               <summary className="cursor-pointer font-semibold uppercase tracking-[0.14em] text-[var(--danger)]">
-                Why it failed
+                Technical details
               </summary>
               <p className="mt-2 normal-case tracking-normal text-[var(--ink)]/75">{errorDisplay.detail}</p>
             </details>

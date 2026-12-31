@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { register } from "node:module";
 import test from "node:test";
-import { makeTargetPreset, makeTimeline } from "./lib/job-fixtures.mjs";
+import { makeAnalysisJob, makeAnalysisResult, makeMetrics, makeTargetPreset, makeTimeline } from "./lib/job-fixtures.mjs";
 
 register("./alias-loader.mjs", import.meta.url);
 
@@ -73,10 +73,17 @@ const {
   formatDb,
   formatIntegratedLufs,
   formatLoudnessRange,
+  formatLoudnessReading,
   formatPeakDbtp,
+  formatTimelineTime,
 } = await import("../../src/lib/format.ts");
-const { loadRecentSessions, mergeRecentSessions } = await import("@/session/persistence");
-const { MAX_SESSION_TIMELINE_POINTS } = await import("../../src/audio/session-file.ts");
+const { loadRecentSessions, mergeRecentSessions, persistRecentSessions } = await import("@/session/persistence");
+const {
+  MAX_SESSION_TIMELINE_POINTS,
+  buildSessionFile,
+  parseSessionFile,
+} = await import("../../src/audio/session-file.ts");
+const { isIncompleteResult } = await import("../../src/audio/compliance.ts");
 const {
   readAnalysisSettingsPreference,
   writeAnalysisSettingsPreference,
@@ -360,6 +367,33 @@ check("=formula filename neutralized", csv.includes("'=1+1.wav"));
 check("@formula filename neutralized", csv.includes("'@cmd.wav"));
 check("-formula filename neutralized", csv.includes("'-mix.wav"));
 check("+formula filename neutralized", csv.includes("'+3dB.wav"));
+/** @param {string} fileName */
+const csvNameCell = (fileName) => buildCsvExport([completedJob(fileName)])
+  .slice(1)
+  .split("\n").slice(1).join("\n")
+  .split(",complete,")[0];
+// Many European spreadsheets split a .csv on ";", so a formula can start mid-name.
+for (const [fileName, cell] of [
+  ["x;=cmd|'/c calc'!A1;.wav", "x;'=cmd|'/c calc'!A1;.wav"],
+  ["x;@SUM(1).wav", "x;'@SUM(1).wav"],
+  ["x;  +1;-1.wav", "x;  '+1;'-1.wav"],
+  ["x\t=1+1.wav", "x\t'=1+1.wav"],
+  ["=1;=2.wav", "'=1;'=2.wav"],
+  ['x;"=1+1;y.wav', `"x;""'=1+1;y.wav"`],
+  ["x\n=1+1.wav", `"x\n'=1+1.wav"`],
+]) {
+  check(`formula after a separator neutralized in ${JSON.stringify(fileName)}`, csvNameCell(fileName) === cell, csvNameCell(fileName));
+}
+for (const fileName of [
+  "Artist - Title.wav",
+  "a=b.wav",
+  "me@home +3 dB.wav",
+  "Suite; Act 2 - Finale.wav",
+  "It's; fine; really.wav",
+  "tab\tand (mix-1).wav",
+]) {
+  check(`ordinary name unchanged in ${JSON.stringify(fileName)}`, csvNameCell(fileName) === fileName, csvNameCell(fileName));
+}
 check("queued job excluded", !csv.includes("not-done-yet.wav"));
 check("one header + completed rows", csvLines.length === completedCount + 1);
 check("ordinary negative LUFS remains numeric", csv.includes("-14.20") && !csv.includes("'-14.20"));
@@ -452,7 +486,25 @@ check("report title present", markdown.includes("# TruePeak Analysis Report"));
 check("ordinary per-file heading present", markdown.includes("## song\\.wav"));
 check("completed count includes malicious completed row", markdown.includes(`Completed files: ${completedCount + 1}`));
 check("measure-only target line present", markdown.includes("- Target: Measure Only"));
-check("queued job excluded", !markdown.includes("not-done-yet.wav"));
+check("queued job gets no section of its own", !markdown.includes("## not\\-done"));
+check(
+  "files without a measurement are listed with their state",
+  /^Completed files: \d+ of \d+$/m.test(markdown) &&
+    /^Not measured: .*not\\-done\\-yet\\\.wav \(queued\)/m.test(markdown),
+);
+check(
+  "Markdown states the tolerance an On target verdict used",
+  / LUFS ±\d+\.\d{2} LU, true peak limit -?\d+\.\d{2} dBTP\)/.test(markdown),
+);
+{
+  const linked = completedJob("see http://3232235777/x and https://evil.invalid/login");
+  const linkedMarkdown = buildMarkdownExport([linked]);
+  check(
+    "a bare web address in imported text is broken up so renderers do not link it",
+    !/https?:/.test(linkedMarkdown) && linkedMarkdown.includes("http&#58;//3232235777/x"),
+  );
+  check("an all-measured report does not mention unmeasured files", !linkedMarkdown.includes("Not measured"));
+}
 check("invalid result never prints -70 as integrated measurement", !markdown.includes("Integrated Loudness: -70"));
 check("invalid reason is human-readable", markdown.includes("No valid measurement"));
 check("unstable LRA is qualified", markdown.includes("LU (unstable; programme shorter than 60 s)"));
@@ -473,8 +525,8 @@ const invalidLraSection = markdown.slice(
   invalidLraEnd < 0 ? undefined : invalidLraEnd,
 );
 check(
-  "invalid LRA leaves the Markdown measurement blank",
-  invalidLraStart >= 0 && invalidLraSection.includes("- Loudness Range: \n"),
+  "invalid LRA says so in Markdown",
+  invalidLraStart >= 0 && invalidLraSection.includes("- Loudness Range: No valid measurement\n"),
 );
 check(
   "Markdown uses the shared two-decimal precision",
@@ -493,6 +545,18 @@ check(
 );
 check("UI true-peak formatter renders the silence sentinel", formatPeakDbtp(-144) === "Silence");
 check("UI sample-peak formatter renders the silence sentinel", formatDb(-144, "dBFS") === "Silence");
+check(
+  "UI loudness reading words its floor as a limit, and nothing above it",
+  formatLoudnessReading(-70) === "Below -70 LUFS" &&
+    formatLoudnessReading(-69.99) === "-69.99 LUFS" &&
+    formatLoudnessReading(null) === "n/a" &&
+    formatLoudnessReading(Number.NaN) === "n/a",
+);
+for (const [seconds, expected] of /** @type {const} */ ([
+  [0, "0:00.0"], [41.4, "0:41.4"], [Math.fround(0.1), "0:00.1"], [59.96, "1:00.0"], [3599.95, "1:00:00.0"], [undefined, "n/a"],
+])) {
+  check(`timeline time ${seconds} reads ${expected}`, formatTimelineTime(seconds) === expected, formatTimelineTime(seconds));
+}
 const quiet = completedJob("quiet.wav", { integratedLufs: -20 });
 const loud = completedJob("loud.wav", { integratedLufs: -10 });
 const selectorJobs = [quiet, invalid, loud];
@@ -631,6 +695,26 @@ check(
   cappedHistory.length === 20 && cappedHistory[0]?.id === "legacy-24",
 );
 
+// A cut-off file has no verdict, so its entry says why. The label stays empty,
+// because a release without the field drops a Measure only entry that has one.
+const cutOff = completedJob("cut.wav");
+cutOff.result.metadata.warnings = ["This file looks incomplete. It should last 0:40, but only 0:02 could be read."];
+const cutOffMeasureOnly = completedJob("cut-measure-only.wav", { measureOnly: true });
+cutOffMeasureOnly.result.metadata.warnings = cutOff.result.metadata.warnings;
+persistRecentSessions([cutOff, cutOffMeasureOnly]);
+const historyWithCutOff = loadRecentSessions();
+for (const { fileName } of [cutOff, cutOffMeasureOnly]) {
+  const entry = historyWithCutOff.find((candidate) => candidate.fileName === fileName);
+  check(`saved history says ${fileName} is incomplete`, entry?.incomplete === true && entry.complianceLabel === null);
+}
+check(
+  "entries stored before the incomplete mark still load without it",
+  historyWithCutOff.length === 20 &&
+    historyWithCutOff.filter((entry) => entry.id.startsWith("legacy-")).length === 18 &&
+    historyWithCutOff.every((entry) => entry.fileName.startsWith("cut") || !("incomplete" in entry)),
+);
+storage.setItem("truepeak-recent-sessions", JSON.stringify({ version: 2, entries: cappedHistory }));
+
 const poisonedEnvelope = JSON.parse(
   storage.getItem("truepeak-recent-sessions") ?? "null",
 );
@@ -675,6 +759,44 @@ check(
   "invalid custom target drafts are not restorable settings",
   readAnalysisSettingsPreference() === null,
 );
+/** @type {import("../../src/lib/workspace-preferences.ts").WorkspaceAnalysisSettings} */
+const savedSettings = {
+  analysisMode: "targeted",
+  selectedPresetId: "broadcast-ebu",
+  customTargetLufs: "-9",
+  customTruePeak: "-1",
+  targetTolerance: "0.5",
+  customPolicy: "protect-true-peak",
+  decodePreference: "auto",
+};
+/** @param {typeof savedSettings} settings */
+function readStoredSettings(settings) {
+  writeAnalysisSettingsPreference(settings);
+  return readAnalysisSettingsPreference();
+}
+check(
+  "settings saved before the custom tolerance existed still load",
+  JSON.stringify(readStoredSettings(savedSettings)) === JSON.stringify(savedSettings),
+);
+check(
+  "a stored custom tolerance is read back",
+  readStoredSettings({ ...savedSettings, customTolerance: "0.3" })?.customTolerance === "0.3",
+);
+// The "Browser first" option is gone. It chose the same decoder as Auto.
+const oldPreference = readStoredSettings({
+  ...savedSettings,
+  decodePreference: /** @type {typeof savedSettings.decodePreference} */ (/** @type {unknown} */ ("browser-first")),
+});
+check(
+  "a stored browser-first preference reads as auto and keeps the other settings",
+  JSON.stringify(oldPreference) === JSON.stringify(savedSettings),
+  JSON.stringify(oldPreference),
+);
+const withBadTolerance = readStoredSettings({ ...savedSettings, customTolerance: "-2" });
+check(
+  "an unusable custom tolerance is dropped without losing the other settings",
+  withBadTolerance?.selectedPresetId === "broadcast-ebu" && withBadTolerance.customTolerance === undefined,
+);
 storage.failWrites = true;
 check(
   "settings persistence reports a blocked write",
@@ -689,6 +811,27 @@ check(
   }) === false,
 );
 Reflect.deleteProperty(globalThis, "window");
+
+{
+  // The screen says "Too loud"; files keep the label they have always carried.
+  const target = makeTargetPreset();
+  const hot = makeAnalysisJob({
+    id: "hot",
+    status: "complete",
+    result: makeAnalysisResult({
+      analysisMode: "targeted",
+      target,
+      metrics: makeMetrics({ integratedLufs: -8, truePeakDbtp: -2, targetDeltaDb: -6, projectedTruePeakDbtp: -8 }),
+    }),
+  });
+  for (const [format, text] of [
+    ["CSV", buildCsvExport([hot])],
+    ["JSON", buildJsonExport([hot])],
+    ["Markdown", buildMarkdownExport([hot])],
+  ]) {
+    check(`${format} export keeps the stored verdict name`, text.includes("Too hot") && !text.includes("Too loud"));
+  }
+}
 
 console.log("\n[F] Empty input + file names");
 const emptyCsv = buildCsvExport([]);
@@ -807,3 +950,33 @@ check(
   ),
 );
 check("small export is pretty-printed (indent present)", smallTimelineJson.includes("\n  "));
+
+test("every report says a file is incomplete, and a session file keeps it", () => {
+  const cutWarning = "This file looks incomplete. It should last 2:00, but only 0:30 could be read. Export or copy it again.";
+  const cut = completedJob("cut.wav", { truePeakDbtp: -1.5 });
+  cut.result.metadata.warnings = ["=HYPERLINK(1)", cutWarning];
+  // As the analyzer writes them: the decoder's warnings first, then its own.
+  cut.result.metrics.warnings = [...cut.result.metadata.warnings, "Short program."];
+  const healthy = completedJob("healthy.wav", { truePeakDbtp: -1.5 });
+
+  const [header, cutRow, healthyRow] = buildCsvExport([cut, healthy]).split("\n");
+  // Existing columns keep their positions, so the new one is last.
+  assert.ok(header.endsWith(",Provenance Warning,Warnings"));
+  assert.ok(cutRow.endsWith(`,"'=HYPERLINK(1) ${cutWarning} Short program."`), cutRow);
+  assert.ok(healthyRow.endsWith(","));
+  const compliance = header.split(",").indexOf("Compliance");
+  assert.equal(cutRow.split(",")[compliance], "Incomplete");
+  assert.equal(healthyRow.split(",")[compliance], "On target");
+
+  const [, cutSection, healthySection] = buildMarkdownExport([cut, healthy]).split("\n## ");
+  assert.match(cutSection, /- \*\*Incomplete file:\*\* This file looks incomplete/);
+  assert.match(cutSection, /- Compliance: Incomplete/);
+  assert.ok(!healthySection.includes("ncomplete"));
+
+  const [cutJson] = JSON.parse(buildJsonExport([cut]));
+  assert.ok(cutJson.result.metadata.warnings.includes(cutWarning));
+  assert.equal(cutJson.compliance, null);
+
+  const { jobs: reopened } = parseSessionFile(buildSessionFile([cut]));
+  assert.ok(reopened[0].result && isIncompleteResult(reopened[0].result));
+});

@@ -1,9 +1,9 @@
 "use client";
 
-import { useEffect, useRef, useSyncExternalStore, type RefObject } from "react";
+import { useEffect, useRef, type RefObject } from "react";
 
 // Native interactive elements plus the app's own interactive extensions
-// (summary discloses Failure details; contenteditable is not used today but
+// (summary discloses Technical details; contenteditable is not used today but
 // is included so a future editable field doesn't silently escape the trap).
 const FOCUSABLE_SELECTOR =
   'a[href], area[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), audio[controls], video[controls], iframe, summary, [contenteditable]:not([contenteditable="false"]), [tabindex]:not([tabindex="-1"])';
@@ -23,6 +23,26 @@ function getFocusableElements(container: HTMLElement | null) {
       element.offsetParent !== null &&
       !(element.hasAttribute("tabindex") && element.tabIndex < 0),
   );
+}
+
+// Safari does not focus a button when it is clicked or tapped. When a layer
+// opens there, focus is still on <body> or on a focusable wrapper around the
+// button, so the last clicked control is remembered to stand in as the opener.
+let lastClickedControl: HTMLElement | null = null;
+if (typeof document !== "undefined") {
+  document.addEventListener(
+    "click",
+    (event) => {
+      lastClickedControl =
+        event.target instanceof Element ? event.target.closest<HTMLElement>(FOCUSABLE_SELECTOR) : null;
+    },
+    true,
+  );
+}
+
+function findOpener(): HTMLElement | null {
+  const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  return active?.contains(lastClickedControl) ? lastClickedControl : active;
 }
 
 // Snapshot of an element's ancestor chain (immediate parent first, stopping
@@ -72,7 +92,6 @@ interface UseModalFocusOptions {
 // must ignore shortcuts while any modal is open):
 //   isModalStackOpen()      — imperative, always current; safe to call from
 //                              a raw document keydown handler outside React.
-//   useModalStackOpen()     — reactive boolean for component render logic.
 
 interface StackEntry {
   panelRef: RefObject<HTMLElement | null>;
@@ -81,7 +100,6 @@ interface StackEntry {
 }
 
 const stack: StackEntry[] = [];
-const stackListeners = new Set<() => void>();
 
 let scrollLockCount = 0;
 let previousBodyOverflow = "";
@@ -91,10 +109,6 @@ let previousBodyPaddingRight = "";
 // attribute before we touched them (so restoration is exact, not a blanket
 // removal that could clobber an unrelated inert element).
 const inertedElements = new Map<HTMLElement, boolean>();
-
-function notifyStackListeners() {
-  stackListeners.forEach((listener) => listener());
-}
 
 function acquireScrollLock() {
   if (scrollLockCount === 0) {
@@ -263,7 +277,6 @@ function pushStackEntry(entry: StackEntry) {
     document.addEventListener("keydown", handleDocumentKeyDown);
   }
   recomputeInertness();
-  notifyStackListeners();
 }
 
 function popStackEntry(entry: StackEntry) {
@@ -276,35 +289,12 @@ function popStackEntry(entry: StackEntry) {
     document.removeEventListener("keydown", handleDocumentKeyDown);
   }
   recomputeInertness();
-  notifyStackListeners();
 }
 
 /** Imperative, always-current check. Safe to call from outside React (e.g. a
  * raw document keydown handler deciding whether to run a global shortcut). */
 export function isModalStackOpen(): boolean {
   return stack.length > 0;
-}
-
-/** Number of currently open modal layers, top of stack last. */
-export function getModalStackDepth(): number {
-  return stack.length;
-}
-
-function subscribeToModalStack(listener: () => void): () => void {
-  stackListeners.add(listener);
-  return () => {
-    stackListeners.delete(listener);
-  };
-}
-
-function getModalStackServerSnapshot(): boolean {
-  return false;
-}
-
-/** Reactive boolean for component render logic — true while any modal layer
- * (ConfirmDialog, DrawerPanel, or anything else using this hook) is open. */
-export function useModalStackOpen(): boolean {
-  return useSyncExternalStore(subscribeToModalStack, isModalStackOpen, getModalStackServerSnapshot);
 }
 
 // Shared modal behavior for the confirm dialog and the drawer: stack-aware
@@ -334,8 +324,7 @@ export function useModalFocus({
       return;
     }
 
-    previousFocusRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    previousFocusRef.current = findOpener();
     previousFocusAncestorsRef.current = collectFocusAncestors(previousFocusRef.current);
 
     const entry: StackEntry = {

@@ -33,33 +33,28 @@ const logoSizeClasses: Record<
 
 export function TruePeakLogo({
   className,
-  markClassName,
   titleClassName,
   subtitle,
-  imageSrc,
   size = "md",
 }: {
   className?: string;
-  markClassName?: string;
   titleClassName?: string;
   subtitle?: string;
-  imageSrc?: string;
   size?: LogoSize;
 }) {
   const styles = logoSizeClasses[size];
-  // The mark renders at 32-48px, so a 96px source covers 2x displays.
-  const resolvedImageSrc = imageSrc ?? "/logo-96.png";
 
   return (
     <span className={cn("inline-flex items-center", styles.gap, className)}>
       <span
-        className={cn("relative shrink-0 overflow-hidden", styles.markWrap, markClassName)}
+        className={cn("relative shrink-0 overflow-hidden", styles.markWrap)}
         aria-hidden="true"
       >
-        {/* Plain img: images are unoptimized, so next/image would only add runtime. */}
+        {/* Plain img: images are unoptimized, so next/image would only add runtime.
+            The mark renders at 32-48px, so a 96px source covers 2x displays. */}
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img
-          src={resolvedImageSrc}
+          src="/logo-96.png"
           alt=""
           decoding="async"
           className="absolute inset-0 h-full w-full object-contain"

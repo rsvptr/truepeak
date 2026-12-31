@@ -2,6 +2,8 @@
 
 import {
   MAX_SESSION_FILE_BYTES,
+  SESSION_FILE_NOT_OPENED,
+  SESSION_FILE_TOO_LARGE,
   parseSessionFile,
 } from "@/audio/session-file";
 import type { AnalysisJob } from "@/types/audio";
@@ -36,7 +38,7 @@ function post(message: SessionImportWorkerResponse) {
 
 self.onmessage = async (event: MessageEvent<SessionImportRequest>) => {
   if (event.data?.type !== "import-session") {
-    post({ type: "error", error: "The session import request was malformed." });
+    post({ type: "error", error: SESSION_FILE_NOT_OPENED });
     return;
   }
 
@@ -46,14 +48,14 @@ self.onmessage = async (event: MessageEvent<SessionImportRequest>) => {
     return;
   }
   if (file.size > MAX_SESSION_FILE_BYTES) {
-    post({ type: "error", error: "That session file is too large to import safely." });
+    post({ type: "error", error: SESSION_FILE_TOO_LARGE });
     return;
   }
 
   try {
     const bytes = await file.arrayBuffer();
     if (bytes.byteLength > MAX_SESSION_FILE_BYTES) {
-      post({ type: "error", error: "That session file is too large to import safely." });
+      post({ type: "error", error: SESSION_FILE_TOO_LARGE });
       return;
     }
 

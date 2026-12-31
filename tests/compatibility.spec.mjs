@@ -36,8 +36,10 @@ test("the root is a cacheable static shell with the real analyzer markup", async
   const cacheControl = response.headers()["cache-control"] ?? "";
   expect(cacheControl).not.toMatch(/private|no-store/i);
   const html = await response.text();
-  expect(html).toContain("Choose your files and start the review");
+  expect(html).toContain("Check LUFS and true peak without uploading your audio");
   expect(html).not.toContain("Preparing the analyzer");
+  // The same condition mounts the analytics scripts.
+  expect(html).toContain("This site collects no usage analytics");
 
   await page.addInitScript(() => {
     window.localStorage.setItem("truepeak-ui-mode", "advanced");
@@ -68,7 +70,9 @@ test("the root is a cacheable static shell with the real analyzer markup", async
   expect(new Set(afterTheme.map((entry) => entry.content)).size).toBe(1);
 });
 
-test("the production bundle completes through the compatibility decoder", async ({ page }) => {
+test("the production bundle completes through the compatibility decoder, and sends nothing out", async ({ page }) => {
+  const requests = [];
+  page.on("request", (request) => requests.push(request));
   await configureCompatibilityFirst(page);
   await uploadCompatibilityFixture(page);
 
@@ -78,6 +82,19 @@ test("the production bundle completes through the compatibility decoder", async 
   await page.getByRole("tab", { name: "Technical" }).click();
   await expect(page.getByText(/Decoder mode:\s*FFmpeg \(WebAssembly\)/)).toBeVisible();
   await expect(page.getByText(/Fallback used after another decoder failed/i)).toHaveCount(0);
+
+  // The page says "Nothing is uploaded". This route is the only one that uses the
+  // network at all, and its request for the core shows that workers are seen here.
+  const { origin } = new URL(page.url());
+  expect(requests.some((request) => request.url().includes("/vendor/ffmpeg/core/"))).toBe(true);
+  expect(
+    requests
+      .filter((request) => {
+        const url = request.url();
+        return request.method() !== "GET" || !/^(?:blob|data):/.test(url) && !url.startsWith(`${origin}/`) || url.includes("alaw-compat-test");
+      })
+      .map((request) => `${request.method()} ${request.url()}`),
+  ).toEqual([]);
 });
 
 test("a missing core reports a plain local decoder error", async ({ page }) => {
@@ -90,7 +107,7 @@ test("a missing core reports a plain local decoder error", async ({ page }) => {
 
   await expect(page.getByText("failed", { exact: true }).first()).toBeVisible();
   const overviewPanel = page.getByRole("tabpanel", { name: "Overview" });
-  await overviewPanel.getByText("Failure details", { exact: true }).click();
+  await overviewPanel.getByText("Technical details", { exact: true }).click();
   await expect(
     overviewPanel.getByText(
       /The compatibility decoder core could not load\. Reload the page and try again\./,
@@ -114,7 +131,7 @@ test("mobile Back dismisses the More sheet and confirmation without leaving the 
 
   await page.getByRole("button", { name: "More session actions" }).click();
   await page.getByRole("menuitem", { name: "Clear session" }).click();
-  await expect(page.getByRole("alertdialog")).toContainText("Clear the current session?");
+  await expect(page.getByRole("alertdialog")).toContainText("Clear 1 file?");
   await page.evaluate(() => window.history.back());
   await expect(page.getByRole("alertdialog")).toHaveCount(0);
   await expect(page).toHaveURL(/screen=session/);
@@ -153,7 +170,7 @@ test("Data Saver keeps the compatibility download opt-in", async ({ page }) => {
   await page.getByLabel("Choose decode path").selectOption("compatibility-first");
   await uploadCompatibilityFixture(page);
   await expect(page.getByText("failed", { exact: true }).first()).toBeVisible();
-  await expect(page.locator("body")).toContainText(/skipped the compatibility decoder because Data Saver/i);
+  await expect(page.locator("body")).toContainText(/needs a decoder of about 10 MB, which is off because of Data Saver or a slow connection/i);
   expect(coreRequests).toBe(0);
 });
 
@@ -177,6 +194,7 @@ test("the loudness timeline chart draws its LUFS axis", async ({ page }) => {
     .setInputFiles(timelineFixturePath);
   await expect(page.getByText(/^-?\d+(?:\.\d+)? LUFS$/).first()).toBeVisible();
 
+  await page.getByRole("button", { name: "Inspect timeline-fixture_48k_24bit.wav" }).click();
   await page.getByRole("tab", { name: "Timeline" }).click();
   await expect(page.locator(".uplot canvas")).toHaveCount(2);
   await expect
@@ -187,6 +205,7 @@ test("the loudness timeline chart draws its LUFS axis", async ({ page }) => {
 });
 
 test.describe("touch input", () => {
+  test.skip(({ browserName }) => browserName !== "chromium", "Touch drags are sent over CDP");
   test.use({ viewport: { width: 375, height: 812 }, hasTouch: true });
 
   test("a touch drag moves the timeline cursor readout", async ({ page }) => {

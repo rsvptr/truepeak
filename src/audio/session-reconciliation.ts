@@ -1,6 +1,12 @@
 import { DEFAULT_TARGET_PRESET } from "@/audio/presets";
-import { planSessionIntake } from "@/audio/session-file";
+import { planSessionIntake, resolveAnalysisProvenance } from "@/audio/session-file";
 import { retargetAnalysisResult } from "@/audio/targeting";
+import {
+  formatDb,
+  formatIntegratedLufs,
+  formatLoudnessRange,
+  formatPeakDbtp,
+} from "@/lib/format";
 import type { AnalysisJob, AnalysisMode, TargetPreset } from "@/types/audio";
 
 export interface SessionReconciliationSettings {
@@ -95,6 +101,62 @@ export function freshRestoredJobs(existing: AnalysisJob[], restored: AnalysisJob
     seen.add(key);
     return true;
   });
+}
+
+/**
+ * What a restored result and a new one have to share to be the same file: its
+ * name, its shape, and every headline reading as the app shows it.
+ */
+function measuredFileKey(job: AnalysisJob): string | null {
+  if (!job.result || resolveAnalysisProvenance(job).kind === "unverified-import") {
+    return null;
+  }
+  const { metadata, metrics } = job.result;
+  return JSON.stringify([
+    job.fileName,
+    metadata.durationSeconds,
+    metadata.sampleRate,
+    metadata.channelCount,
+    formatIntegratedLufs(metrics),
+    formatPeakDbtp(metrics.truePeakDbtp),
+    formatDb(metrics.samplePeakDbfs, "dBFS"),
+    formatLoudnessRange(metrics),
+  ]);
+}
+
+/**
+ * Which restored row each finished file takes the place of, by the file's id.
+ * One row per file, and one file per row. A row another tab owns stays: its
+ * recovery copy is not this tab's to delete.
+ */
+export function planRestoredReplacements(jobs: AnalysisJob[], finished: AnalysisJob[]) {
+  const restoredByKey = new Map<string, AnalysisJob[]>();
+  for (const job of jobs) {
+    const key = job.restored && !job.ownedByOtherTab ? measuredFileKey(job) : null;
+    if (key != null) {
+      restoredByKey.set(key, [...(restoredByKey.get(key) ?? []), job]);
+    }
+  }
+
+  const plan = new Map<string, AnalysisJob>();
+  for (const job of finished) {
+    const key = job.restored || job.replacedJobId ? null : measuredFileKey(job);
+    const restored = key == null ? undefined : restoredByKey.get(key)?.shift();
+    if (restored) {
+      plan.set(job.id, restored);
+    }
+  }
+  return plan;
+}
+
+/** The file as it stands in the restored row's place, now and after a reload. */
+export function takePlaceOf(job: AnalysisJob, restored: AnalysisJob): AnalysisJob {
+  return {
+    ...job,
+    createdAt: restored.createdAt,
+    addedIndex: restored.addedIndex,
+    replacedJobId: restored.id,
+  };
 }
 
 export interface ImportMergePlan {

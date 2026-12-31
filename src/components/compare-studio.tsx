@@ -2,13 +2,14 @@
 
 import { memo, useMemo, useRef, useState } from "react";
 import { ArrowRightLeft, AudioLines, BarChart3, CircleAlert, Target, Waves } from "lucide-react";
-import { getComplianceSummary, type ComplianceState } from "@/audio/compliance";
+import { complianceScreenName, getComplianceSummary, getShownGain, isIncompleteResult, isTruePeakOverLimit, type ComplianceState } from "@/audio/compliance";
 import {
   describeIntegratedInvalidReason,
   formatDb,
   formatDuration,
   formatIntegratedLufs,
   formatLoudnessRange,
+  formatLoudnessReading,
   formatLufs,
   formatPeakDbtp,
   formatPresetLufs,
@@ -24,12 +25,15 @@ import {
   type SessionStats,
 } from "@/lib/session-selectors";
 import { describeResultBadges } from "@/lib/job-ui";
-import { complianceToneClass, deltaToneClass } from "@/lib/status-tone";
+import { complianceToneClass, deltaToneClass, FORCED_COLORS_PRESSED } from "@/lib/status-tone";
+import { atLeast, LOUDNESS_MIN_SPAN_LU, PEAK_MIN_SPAN_DB } from "@/lib/chart-scale";
 import { cn } from "@/lib/utils";
 import type { AnalysisMode, TargetPreset } from "@/types/audio";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { MetricReading } from "@/components/metric-reading";
+import { SessionMetricTile } from "@/components/session-metric-tile";
 
 export type CompareView = "cards" | "board" | "reference" | "table";
 export type CompareSort = "integrated" | "truePeak" | "lra" | "gain" | "duration" | "name";
@@ -67,15 +71,15 @@ const LANE_PREVIEW_COUNT = 8;
 // truncating.
 const MAIN_VIEW_PAGE_SIZE = 60;
 const TARGETED_VIEWS: Array<{ id: CompareView; label: string; description: string }> = [
-  { id: "cards", label: "Ranked cards", description: "Scan the batch in a richer card view." },
-  { id: "board", label: "Status board", description: "Group files by what needs attention next." },
-  { id: "reference", label: "Reference delta", description: "See how each file differs from a chosen reference." },
-  { id: "table", label: "Comparison table", description: "Use a dense table when you want everything at once." },
+  { id: "cards", label: "Ranked cards", description: "One card per file, in the order you sort by." },
+  { id: "board", label: "Status board", description: "Files grouped by verdict." },
+  { id: "reference", label: "Reference delta", description: "How far each file is from one you choose." },
+  { id: "table", label: "Comparison table", description: "The main readings in one table." },
 ];
 const MEASURE_ONLY_VIEWS: Array<{ id: CompareView; label: string; description: string }> = [
-  { id: "cards", label: "Ranked cards", description: "Scan loudness, peak, and dynamics without applying a target." },
-  { id: "reference", label: "Reference delta", description: "Compare measured deltas against a chosen file, or leave reference off." },
-  { id: "table", label: "Comparison table", description: "Use a dense table when you want everything at once." },
+  { id: "cards", label: "Ranked cards", description: "One card per file, in the order you sort by." },
+  { id: "reference", label: "Reference delta", description: "How far each file is from one you choose." },
+  { id: "table", label: "Comparison table", description: "The main readings in one table." },
 ];
 const TARGETED_SORTS: Array<{ id: CompareSort; label: string }> = [
   { id: "integrated", label: "Integrated" },
@@ -95,20 +99,27 @@ const MEASURE_ONLY_SORTS: Array<{ id: CompareSort; label: string }> = [
 const COMPARE_FILTERS: Array<{ id: CompareFilter; label: string }> = [
   { id: "all", label: "All" },
   { id: "on-target", label: "On target" },
-  { id: "attention", label: "Attention" },
+  { id: "attention", label: "Needs attention" },
 ];
-type BoardState = ComplianceState | "integrated-unavailable";
+type BoardState = ComplianceState | "incomplete" | "integrated-unavailable";
 
 const BOARD_COLUMNS: Array<{ state: BoardState; label: string; description: string }> = [
-  { state: "on-target", label: "On target", description: "Inside the selected loudness window." },
-  { state: "below-target", label: "Needs gain", description: "Below target and likely wants gain." },
-  { state: "above-target", label: "Too hot", description: "Above target and likely wants attenuation." },
-  { state: "ceiling-limited", label: "Ceiling-limited", description: "Projected peak is capping the gain move." },
-  { state: "integrated-unavailable", label: "Integrated unavailable", description: "No valid integrated reading; re-analyze suitable program material before target decisions." },
+  { state: "incomplete", label: "Incomplete", description: "Shorter than the file says it should be. Export or copy it again." },
+  { state: "on-target", label: "On target", description: "Within tolerance, and true peak isn't over the limit." },
+  { state: "below-target", label: "Needs gain", description: "Quieter than the target, with room to turn it up." },
+  { state: "above-target", label: complianceScreenName("above-target"), description: "Louder than the target. Turn it down." },
+  { state: "ceiling-limited", label: complianceScreenName("ceiling-limited"), description: "True peak stops the file from reaching target, or is already over the limit." },
+  { state: "integrated-unavailable", label: "Integrated unavailable", description: "Silent, too short, or too quiet to measure. Check the export." },
 ];
-// Forced colors drops the primary-variant fill, so pressed toggles need a
-// system-colour indication of their own.
-const FORCED_COLORS_PRESSED = "aria-pressed:forced-colors:border-[Highlight] aria-pressed:forced-colors:bg-[Highlight] aria-pressed:forced-colors:text-[HighlightText] aria-pressed:forced-colors:forced-color-adjust-none";
+
+function getBoardState({ result }: CompletedAnalysisJob): BoardState | undefined {
+  if (isIncompleteResult(result)) {
+    return "incomplete";
+  }
+  return result.metrics.integratedValid === false
+    ? "integrated-unavailable"
+    : getComplianceSummary(result)?.state;
+}
 
 function axisPercent(value: number, min: number, max: number) {
   if (!Number.isFinite(value) || !Number.isFinite(min) || !Number.isFinite(max) || max <= min) {
@@ -138,6 +149,7 @@ interface SuperlativeSpec {
   metricText: string | null;
   emptyHint: string;
   accent?: boolean;
+  overLimit?: boolean;
 }
 
 interface SuperlativeTile {
@@ -146,6 +158,7 @@ interface SuperlativeTile {
   value: string;
   hint?: string;
   accent?: boolean;
+  overLimit?: boolean;
 }
 
 // ["Closest to target", "Quietest file", "Widest LRA"] reads as
@@ -185,11 +198,13 @@ function mergeSuperlativeTiles(specs: SuperlativeSpec[]): SuperlativeTile[] {
         value: spec.job.fileName,
         hint: spec.metricText ?? spec.emptyHint,
         accent: spec.accent,
+        overLimit: spec.overLimit,
       });
       continue;
     }
 
     const existing = tiles[existingIndex];
+    existing.overLimit ||= spec.overLimit;
     const labels = mergedLabelsByIndex.get(existingIndex) ?? [existing.label];
     labels.push(spec.label);
     mergedLabelsByIndex.set(existingIndex, labels);
@@ -232,8 +247,8 @@ function compareJobs(
       );
     case "gain":
       return compareOptionalMetric(
-        left.result.metrics.targetDeltaDb,
-        right.result.metrics.targetDeltaDb,
+        getShownGain(left.result).targetDeltaDb,
+        getShownGain(right.result).targetDeltaDb,
         compareDirection,
       );
     case "duration":
@@ -255,20 +270,15 @@ function compareJobs(
   return compareDirection === "asc" ? compare : -compare;
 }
 
-interface TableRowBadge {
-  key: string;
-  label: string;
-  className?: string;
-}
-
 interface TableRowModel {
   isSelected: boolean;
-  badges: TableRowBadge[];
+  badges: ReturnType<typeof describeResultBadges>;
   integratedDisplay: string;
   referenceDeltaDisplay: string | null;
   referenceDeltaToneClass: string;
   gainDisplay: string;
   truePeakDisplay: string;
+  truePeakOverCeiling: boolean;
   lraDisplay: string;
   durationDisplay: string;
   decoderLabel: string;
@@ -284,11 +294,6 @@ function buildTableRowModel(
   isSelected: boolean,
   analysisMode: AnalysisMode,
 ): TableRowModel {
-  const badges: TableRowBadge[] = describeResultBadges(job, analysisMode);
-  if (job.result.metrics.normalizationLimited) {
-    badges.push({ key: "ceiling-limited", label: "Ceiling-limited", className: "tone-warning" });
-  }
-
   const referenceDelta =
     referenceJob && job.result.metrics.integratedValid !== false && referenceJob.result.metrics.integratedValid !== false
       ? job.result.metrics.integratedLufs - referenceJob.result.metrics.integratedLufs
@@ -296,49 +301,17 @@ function buildTableRowModel(
 
   return {
     isSelected,
-    badges,
+    badges: describeResultBadges(job, analysisMode),
     integratedDisplay: formatIntegratedLufs(job.result.metrics),
     referenceDeltaDisplay: referenceJob ? formatRelativeLu(referenceDelta) : null,
     referenceDeltaToneClass: deltaToneClass(referenceDelta),
-    gainDisplay: formatRelativeDb(job.result.metrics.targetDeltaDb),
+    gainDisplay: formatRelativeDb(getShownGain(job.result).targetDeltaDb),
     truePeakDisplay: formatPeakDbtp(job.result.metrics.truePeakDbtp),
+    truePeakOverCeiling: analysisMode === "targeted" && isTruePeakOverLimit(job.result.metrics.truePeakDbtp, job.result.target),
     lraDisplay: formatLoudnessRange(job.result.metrics),
     durationDisplay: formatDuration(job.result.metadata.durationSeconds),
     decoderLabel: job.result.metadata.decoderLabel,
   };
-}
-
-function CompareMetricTile({
-  label,
-  value,
-  hint,
-  accent = false,
-}: {
-  label: string;
-  value: string;
-  hint?: string;
-  accent?: boolean;
-}) {
-  // Keep a numeric reading and its unit on one line; a trailing qualifier such
-  // as "(unstable)" drops to its own muted line instead of wrapping mid-value.
-  const [, reading = value, qualifier] = /^(.*?)(?: (\([^)]*\)))?$/.exec(value) ?? [];
-  return (
-    <div
-      className={cn(
-        "min-w-0 rounded-[22px] border p-4",
-        accent
-          ? "border-[color:var(--accent)]/25 bg-[color:var(--accent-soft)]"
-          : "border-[var(--line)]/70 bg-[var(--surface-1)]/64",
-      )}
-    >
-      <div className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">{label}</div>
-      <div className="mt-2 min-w-0 break-words text-[clamp(1.05rem,1.6vw,1.5rem)] font-semibold leading-tight tabular-nums text-[var(--ink)]">
-        <span className={/^[-+]?\d/.test(reading) ? "whitespace-nowrap" : undefined}>{reading}</span>
-        {qualifier ? <span className="mt-0.5 block text-xs font-medium text-[var(--muted)]">{qualifier}</span> : null}
-      </div>
-      {hint ? <div className="mt-1 min-w-0 break-words text-xs leading-5 text-[var(--muted)]">{hint}</div> : null}
-    </div>
-  );
 }
 
 /**
@@ -368,7 +341,7 @@ const CompareBoardCard = memo(function CompareBoardCard({
     >
       <div className="flex flex-col gap-3 @[26rem]:flex-row @[26rem]:items-start @[26rem]:justify-between">
         <div className="min-w-0">
-          <div dir="auto" className="break-words text-sm font-semibold text-[var(--ink)]">{job.fileName}</div>
+          <div dir="auto" className="break-words text-left text-sm font-semibold text-[var(--ink)]">{job.fileName}</div>
           <div className="mt-2 flex flex-wrap gap-2">
             {badges.map((badge) => (
               <Badge
@@ -382,16 +355,16 @@ const CompareBoardCard = memo(function CompareBoardCard({
             ))}
           </div>
         </div>
-        <Button type="button" size="sm" variant="ghost" onClick={() => onOpenJob(job.id)} aria-label={`Inspect ${job.fileName}`} className="shrink-0">Inspect</Button>
+        <Button type="button" size="sm" variant="secondary" onClick={() => onOpenJob(job.id)} aria-label={`Inspect ${job.fileName}`} className="shrink-0 self-start">Inspect</Button>
       </div>
       {/* Container query, not sm:. At 2xl the board is five columns wide, so this
           card is about 205px across while the viewport is >=1536px: a viewport
           breakpoint put three tiles into ~60px columns each and the labels
           overprinted the values. */}
       <div className="mt-4 grid gap-3 @[24rem]:grid-cols-3">
-        <CompareMetricTile label="Integrated" value={formatIntegratedLufs(job.result.metrics)} accent />
-        <CompareMetricTile label="True peak" value={formatPeakDbtp(job.result.metrics.truePeakDbtp)} />
-        <CompareMetricTile label="Gain" value={formatRelativeDb(job.result.metrics.targetDeltaDb)} />
+        <SessionMetricTile label="Integrated" value={formatIntegratedLufs(job.result.metrics)} accent />
+        <SessionMetricTile label="True peak" value={formatPeakDbtp(job.result.metrics.truePeakDbtp)} overCeiling={isTruePeakOverLimit(job.result.metrics.truePeakDbtp, job.result.target)} />
+        <SessionMetricTile label="Gain" value={formatRelativeDb(getShownGain(job.result).targetDeltaDb)} />
       </div>
     </div>
   );
@@ -406,38 +379,50 @@ function RangeLane({
   markerPercent,
   markerLabel,
   toneClassName,
+  overCeiling = false,
 }: {
   label: string;
   valueLabel: string;
   minLabel: string;
   maxLabel: string;
-  valuePercent: number;
+  /** Left out for silence, which is not on the scale. */
+  valuePercent?: number;
   markerPercent?: number;
   markerLabel?: string;
   toneClassName: string;
+  overCeiling?: boolean;
 }) {
   return (
     <div>
-      <div className="flex items-start justify-between gap-3 text-[0.6875rem] uppercase tracking-[0.14em] text-[var(--muted)]">
-        <span className="min-w-0 break-words">{label}</span>
-        <span className="shrink-0 text-[var(--ink)]">{valueLabel}</span>
+      <div className="flex items-start justify-between gap-3 text-[0.6875rem] tracking-[0.14em] text-[var(--muted)]">
+        <span className="min-w-0 break-words uppercase">{label}</span>
+        <span className={cn("shrink-0 tracking-normal tabular-nums", overCeiling ? "text-[var(--danger)]" : "text-[var(--ink)]")}>{overCeiling ? "Over limit: " : ""}{valueLabel}</span>
       </div>
-      <div className="relative mt-2 h-2.5 rounded-full bg-[var(--surface-2)]">
+      {/* The caption sits at its tick, above the track, where it cannot run into
+          the range ends below. Shifting it back by the same percentage of its
+          own width keeps it inside the track at either end. */}
+      {markerPercent != null && markerLabel ? (
+        <div className="mt-1 text-[0.6875rem] leading-4 text-[var(--muted)]">
+          <span className="relative inline-block whitespace-nowrap" style={{ left: `${markerPercent}%`, transform: `translateX(-${markerPercent}%)` }}>{markerLabel}</span>
+        </div>
+      ) : null}
+      <div className="relative mt-2 h-2.5 rounded-full bg-[var(--surface-2)] forced-colors:border forced-colors:border-[CanvasText]">
         {markerPercent != null ? (
-          <div className="absolute top-1/2 h-4 w-px -translate-x-1/2 -translate-y-1/2 bg-[var(--muted)]" style={{ left: `${markerPercent}%` }} />
+          <div className="absolute top-1/2 h-4 w-px -translate-x-1/2 -translate-y-1/2 bg-[var(--muted)] forced-colors:bg-[CanvasText]" style={{ left: `${markerPercent}%` }} />
         ) : null}
-        <div
-          className={cn(
-            "absolute top-1/2 h-4 w-4 -translate-x-1/2 -translate-y-1/2 rounded-full border border-[var(--control-line)] shadow-[0_0_0_4px_var(--surface-1)]",
-            toneClassName,
-          )}
-          style={{ left: `${valuePercent}%` }}
-        />
+        {valuePercent != null ? (
+          <div
+            className={cn(
+              "absolute top-1/2 h-4 w-4 -translate-x-1/2 -translate-y-1/2 rounded-full border border-[var(--control-line)] shadow-[0_0_0_4px_var(--surface-1)]",
+              toneClassName,
+            )}
+            style={{ left: `${valuePercent}%` }}
+          />
+        ) : null}
       </div>
-      <div className="mt-1 grid grid-cols-[1fr_minmax(0,1.4fr)_1fr] gap-3 text-[0.6875rem] text-[var(--muted)]">
-        <span className="min-w-0 break-words">{minLabel}</span>
-        <span className="min-w-0 break-words text-center">{markerLabel ?? "Batch range"}</span>
-        <span className="min-w-0 break-words text-right">{maxLabel}</span>
+      <div className="mt-1.5 flex justify-between gap-3 text-[0.6875rem] tabular-nums text-[var(--muted)]">
+        <span>{minLabel}</span>
+        <span className="text-right">{maxLabel}</span>
       </div>
     </div>
   );
@@ -467,8 +452,9 @@ const CompareRankedCard = memo(function CompareRankedCard({
   onOpenJob,
 }: CompareRankedCardProps) {
   const badges = describeResultBadges(job, analysisMode);
+  const projectedPeak = getShownGain(job.result).projectedTruePeakDbtp;
   const distanceToTarget =
-    currentTarget && job.result.metrics.integratedValid !== false
+    currentTarget && job.result.metrics.integratedValid !== false && !isIncompleteResult(job.result)
       ? Math.abs(job.result.metrics.integratedLufs - currentTarget.loudnessTargetLufs)
       : null;
 
@@ -483,31 +469,30 @@ const CompareRankedCard = memo(function CompareRankedCard({
           <div className="flex flex-wrap items-center gap-2">
             <Badge>#{rank}</Badge>
             {badges.map((badge) => <Badge key={badge.key} className={badge.className}>{badge.label}</Badge>)}
-            {job.result.metrics.normalizationLimited ? <Badge className="tone-warning">Ceiling-limited</Badge> : null}
           </div>
-          <h3 dir="auto" className="mt-3 break-words text-xl font-semibold text-[var(--ink)]">{job.fileName}</h3>
+          <h3 dir="auto" className="mt-3 break-words text-left text-xl font-semibold text-[var(--ink)]">{job.fileName}</h3>
           <p className="mt-2 break-words text-sm leading-6 text-[var(--muted)]">{job.result.metadata.channelLayout.name}, {numberFormatter.format(job.result.metadata.sampleRate)} Hz, {job.result.metadata.decoderLabel}</p>
         </div>
         <Button type="button" size="sm" variant="secondary" onClick={() => onOpenJob(job.id)} aria-label={`Inspect ${job.fileName}`}>Inspect</Button>
       </div>
-      <div className="mt-5 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <CompareMetricTile label="Integrated" value={formatIntegratedLufs(job.result.metrics)} hint={job.result.metrics.integratedValid === false ? describeIntegratedInvalidReason(job.result.metrics.integratedInvalidReason) : undefined} accent />
-        <CompareMetricTile label="True peak" value={formatPeakDbtp(job.result.metrics.truePeakDbtp)} />
-        <CompareMetricTile label="LRA" value={formatLoudnessRange(job.result.metrics)} />
-        <CompareMetricTile label="Max short-term" value={formatLufs(job.result.metrics.maxShortTermLufs)} />
+      <div className="mt-5 grid gap-3 sm:grid-cols-2">
+        <SessionMetricTile label="Integrated" value={formatIntegratedLufs(job.result.metrics)} hint={job.result.metrics.integratedValid === false ? describeIntegratedInvalidReason(job.result.metrics.integratedInvalidReason) : undefined} accent />
+        <SessionMetricTile label="True peak" value={formatPeakDbtp(job.result.metrics.truePeakDbtp)} overCeiling={analysisMode === "targeted" && isTruePeakOverLimit(job.result.metrics.truePeakDbtp, job.result.target)} />
+        <SessionMetricTile label="LRA" value={formatLoudnessRange(job.result.metrics)} />
+        <SessionMetricTile label="Max short-term" value={formatLoudnessReading(job.result.metrics.maxShortTermLufs)} />
       </div>
-      <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-        <div className="rounded-[20px] border border-[var(--line)] bg-[var(--surface-0)] px-4 py-3">
+      <div className="mt-4 grid gap-3 sm:grid-cols-3">
+        <div className="rounded-[20px] border border-[var(--line)] bg-[var(--surface-0)] px-4 py-3 lg:px-3 xl:px-4">
           <div className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">{analysisMode === "targeted" ? "Distance to target" : "Ungated loudness"}</div>
-          <div className="mt-2 whitespace-nowrap text-lg font-semibold tabular-nums text-[var(--ink)]">{analysisMode === "targeted" ? formatDb(distanceToTarget, "LU") : formatLufs(job.result.metrics.ungatedLufs)}</div>
+          <div className="mt-2 text-lg lg:text-base xl:text-lg font-semibold tabular-nums text-[var(--ink)]"><MetricReading value={analysisMode === "targeted" ? formatDb(distanceToTarget, "LU") : formatLoudnessReading(job.result.metrics.ungatedLufs)} /></div>
         </div>
-        <div className="rounded-[20px] border border-[var(--line)] bg-[var(--surface-0)] px-4 py-3">
-          <div className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">{analysisMode === "targeted" ? "Gain move" : "Sample peak"}</div>
-          <div className="mt-2 whitespace-nowrap text-lg font-semibold tabular-nums text-[var(--ink)]">{analysisMode === "targeted" ? formatRelativeDb(job.result.metrics.targetDeltaDb) : formatDb(job.result.metrics.samplePeakDbfs, "dBFS")}</div>
+        <div className="rounded-[20px] border border-[var(--line)] bg-[var(--surface-0)] px-4 py-3 lg:px-3 xl:px-4">
+          <div className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">{analysisMode === "targeted" ? "Suggested gain" : "Sample peak"}</div>
+          <div className="mt-2 whitespace-nowrap text-lg lg:text-base xl:text-lg font-semibold tabular-nums text-[var(--ink)]">{analysisMode === "targeted" ? formatRelativeDb(getShownGain(job.result).targetDeltaDb) : formatDb(job.result.metrics.samplePeakDbfs, "dBFS")}</div>
         </div>
-        <div className="rounded-[20px] border border-[var(--line)] bg-[var(--surface-0)] px-4 py-3">
+        <div className="rounded-[20px] border border-[var(--line)] bg-[var(--surface-0)] px-4 py-3 lg:px-3 xl:px-4">
           <div className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">{analysisMode === "targeted" ? "Projected peak" : "Duration"}</div>
-          <div className="mt-2 whitespace-nowrap text-lg font-semibold tabular-nums text-[var(--ink)]">{analysisMode === "targeted" ? formatPeakDbtp(job.result.metrics.projectedTruePeakDbtp) : formatDuration(job.result.metadata.durationSeconds)}</div>
+          <div className="mt-2 whitespace-nowrap text-lg lg:text-base xl:text-lg font-semibold tabular-nums text-[var(--ink)]">{analysisMode === "targeted" ? <MetricReading value={formatPeakDbtp(projectedPeak)} overCeiling={isTruePeakOverLimit(projectedPeak, job.result.target)} /> : formatDuration(job.result.metadata.durationSeconds)}</div>
         </div>
       </div>
     </Card>
@@ -542,7 +527,9 @@ const CompareReferenceCard = memo(function CompareReferenceCard({
   const lraDelta = lraDeltaInvalid || lraDeltaUnstable
     ? null
     : job.result.metrics.loudnessRange - referenceJob.result.metrics.loudnessRange;
-  const gainDelta = job.result.metrics.targetDeltaDb == null || referenceJob.result.metrics.targetDeltaDb == null ? null : job.result.metrics.targetDeltaDb - referenceJob.result.metrics.targetDeltaDb;
+  const gain = getShownGain(job.result).targetDeltaDb;
+  const referenceGain = getShownGain(referenceJob.result).targetDeltaDb;
+  const gainDelta = gain == null || referenceGain == null ? null : gain - referenceGain;
   const isReference = job.id === referenceJob.id;
 
   return (
@@ -560,8 +547,7 @@ const CompareReferenceCard = memo(function CompareReferenceCard({
             {isReference ? <Badge>Reference</Badge> : null}
             {badges.map((badge) => <Badge key={badge.key} className={badge.className}>{badge.label}</Badge>)}
           </div>
-          <h3 dir="auto" className="mt-3 break-words text-xl font-semibold text-[var(--ink)]">{job.fileName}</h3>
-          <p className="mt-2 break-words text-sm leading-6 text-[var(--muted)]">Compare this file against {referenceJob.fileName} before making batch-wide decisions.</p>
+          <h3 dir="auto" className="mt-3 break-words text-left text-xl font-semibold text-[var(--ink)]">{job.fileName}</h3>
         </div>
         <Button type="button" size="sm" variant="secondary" onClick={() => onOpenJob(job.id)} aria-label={`Inspect ${job.fileName}`} className="shrink-0">Inspect</Button>
       </div>
@@ -614,7 +600,7 @@ const CompareTableMobileRow = memo(function CompareTableMobileRow({
           <Badge key={badge.key} className={badge.className}>{badge.label}</Badge>
         ))}
       </div>
-      <h3 dir="auto" className="mt-3 wrap-anywhere text-lg font-semibold">{job.fileName}</h3>
+      <h3 dir="auto" className="mt-3 text-left wrap-anywhere text-lg font-semibold">{job.fileName}</h3>
       <div className="mt-4 grid grid-cols-2 gap-3">
         <div>
           <div className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">Integrated</div>
@@ -634,7 +620,7 @@ const CompareTableMobileRow = memo(function CompareTableMobileRow({
         ) : null}
         <div>
           <div className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">True peak</div>
-          <div className="mt-1 font-semibold tabular-nums">{row.truePeakDisplay}</div>
+          <div className="mt-1 font-semibold tabular-nums"><MetricReading value={row.truePeakDisplay} overCeiling={row.truePeakOverCeiling} /></div>
         </div>
         <div>
           <div className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">LRA</div>
@@ -664,18 +650,18 @@ const CompareTableDesktopRow = memo(function CompareTableDesktopRow({
 
   return (
     <tr
-      className={cn("text-[var(--ink)]", row.isSelected ? "[&>td]:border-[color:var(--accent)]/40 [&>td]:bg-[color:var(--accent-soft)]" : "")}
+      className={cn("text-[var(--ink)]", row.isSelected ? "[&>*]:border-[color:var(--accent)]/40 [&>*]:bg-[color:var(--accent-soft)]" : "")}
       aria-current={row.isSelected ? "true" : undefined}
     >
-      <td className="rounded-l-[20px] border border-r-0 border-[var(--line)] px-4 py-4"><div dir="auto" className="wrap-anywhere font-semibold">{job.fileName}</div><div className="mt-2 flex flex-wrap gap-2">{row.badges.map((badge) => <Badge key={badge.key} className={badge.className}>{badge.label}</Badge>)}</div></td>
-      <td className="border border-l-0 border-r-0 border-[var(--line)] whitespace-nowrap px-4 py-4 tabular-nums">{row.integratedDisplay}</td>
-      {showReferenceColumn ? <td className={cn("border border-l-0 border-r-0 border-[var(--line)] whitespace-nowrap px-4 py-4 font-semibold tabular-nums", row.referenceDeltaToneClass)}>{row.referenceDeltaDisplay}</td> : null}
-      {analysisMode === "targeted" ? <td className="border border-l-0 border-r-0 border-[var(--line)] whitespace-nowrap px-4 py-4 tabular-nums">{row.gainDisplay}</td> : null}
-      <td className="border border-l-0 border-r-0 border-[var(--line)] whitespace-nowrap px-4 py-4 tabular-nums">{row.truePeakDisplay}</td>
-      <td className="hidden border border-l-0 border-r-0 border-[var(--line)] whitespace-nowrap px-4 py-4 tabular-nums md:table-cell">{row.lraDisplay}</td>
-      <td className="hidden border border-l-0 border-r-0 border-[var(--line)] whitespace-nowrap px-4 py-4 tabular-nums xl:table-cell">{row.durationDisplay}</td>
-      <td className="hidden break-words border border-l-0 border-r-0 border-[var(--line)] px-4 py-4 2xl:table-cell">{row.decoderLabel}</td>
-      <td className="rounded-r-[20px] border border-l-0 border-[var(--line)] px-4 py-4"><Button type="button" size="sm" variant="ghost" onClick={() => onOpenJob(job.id)} aria-label={`Inspect ${job.fileName}`}>Inspect</Button></td>
+      <th scope="row" className="rounded-l-[20px] border border-r-0 border-[var(--line)] px-4 py-4 text-left align-top font-normal"><div dir="auto" className="text-left wrap-anywhere font-semibold">{job.fileName}</div><div className="mt-2 flex flex-wrap gap-2">{row.badges.map((badge) => <Badge key={badge.key} className={badge.className}>{badge.label}</Badge>)}</div></th>
+      <td className="border border-l-0 border-r-0 border-[var(--line)] px-4 py-4 text-right align-top tabular-nums"><MetricReading value={row.integratedDisplay} /></td>
+      {showReferenceColumn ? <td className={cn("border border-l-0 border-r-0 border-[var(--line)] whitespace-nowrap px-4 py-4 text-right align-top font-semibold tabular-nums", row.referenceDeltaToneClass)}>{row.referenceDeltaDisplay}</td> : null}
+      {analysisMode === "targeted" ? <td className="border border-l-0 border-r-0 border-[var(--line)] whitespace-nowrap px-4 py-4 text-right align-top tabular-nums">{row.gainDisplay}</td> : null}
+      <td className="border border-l-0 border-r-0 border-[var(--line)] px-4 py-4 text-right align-top tabular-nums"><MetricReading value={row.truePeakDisplay} overCeiling={row.truePeakOverCeiling} /></td>
+      <td className="border border-l-0 border-r-0 border-[var(--line)] px-4 py-4 text-right align-top tabular-nums"><MetricReading value={row.lraDisplay} /></td>
+      <td className="hidden border border-l-0 border-r-0 border-[var(--line)] whitespace-nowrap px-4 py-4 text-right align-top tabular-nums xl:table-cell">{row.durationDisplay}</td>
+      <td className="hidden break-words border border-l-0 border-r-0 border-[var(--line)] px-4 py-4 align-top 2xl:table-cell">{row.decoderLabel}</td>
+      <td className="rounded-r-[20px] border border-l-0 border-[var(--line)] px-4 py-4 text-right align-top"><Button type="button" size="sm" variant="ghost" onClick={() => onOpenJob(job.id)} aria-label={`Inspect ${job.fileName}`} className="-my-2 -mr-3">Inspect</Button></td>
     </tr>
   );
 });
@@ -703,6 +689,7 @@ export const CompareStudio = memo(function CompareStudio({
   const compareSort = compareSortProp;
   const compareDirection = compareDirectionProp;
   const compareFilter = compareFilterProp;
+  const hasReferencePicker = compareView === "reference" || compareView === "table";
   const {
     attentionJobs,
     closestToTargetJob,
@@ -755,13 +742,8 @@ export const CompareStudio = memo(function CompareStudio({
     () =>
       BOARD_COLUMNS.map((column) => ({
         ...column,
-        jobs: sortedJobs.filter((job) =>
-          column.state === "integrated-unavailable"
-            ? job.result.metrics.integratedValid === false
-            : job.result.metrics.integratedValid !== false &&
-              getComplianceSummary(job.result)?.state === column.state,
-        ),
-      })),
+        jobs: sortedJobs.filter((job) => getBoardState(job) === column.state),
+      })).filter((group) => group.state !== "incomplete" || group.jobs.length > 0),
     [sortedJobs],
   );
   const referenceJob = useMemo(
@@ -796,7 +778,12 @@ export const CompareStudio = memo(function CompareStudio({
     [readyJobs],
   );
   const peakSpread = useMemo(
-    () => insightSpread(readyJobs.map((job) => job.result.metrics.truePeakDbtp)),
+    () =>
+      insightSpread(
+        readyJobs
+          .map((job) => job.result.metrics.truePeakDbtp)
+          .filter((value) => !isSilencePeak(value)),
+      ),
     [readyJobs],
   );
   const decoderSummary = decoderMix.length
@@ -814,10 +801,9 @@ export const CompareStudio = memo(function CompareStudio({
     const marker = analysisMode === "targeted" && currentTarget ? currentTarget.loudnessTargetLufs : null;
     const rangeValues = marker == null ? values : [...values, marker];
     return {
-      min: Math.min(...rangeValues),
-      max: Math.max(...rangeValues),
+      ...atLeast(Math.min(...rangeValues), Math.max(...rangeValues), LOUDNESS_MIN_SPAN_LU),
       marker,
-      label: marker == null ? "Batch range" : `Target ${formatPresetLufs(marker)}`,
+      label: marker == null ? undefined : `Target ${formatPresetLufs(marker)}`,
     };
   }, [analysisMode, currentTarget, readyJobs]);
 
@@ -831,10 +817,9 @@ export const CompareStudio = memo(function CompareStudio({
     }
     const rangeValues = marker == null ? values : [...values, marker];
     return {
-      min: Math.min(...rangeValues),
-      max: Math.max(...rangeValues),
+      ...atLeast(Math.min(...rangeValues), Math.max(...rangeValues), PEAK_MIN_SPAN_DB),
       marker,
-      label: marker == null ? "Batch range" : `Ceiling ${formatPresetPeakDbtp(marker)}`,
+      label: marker == null ? undefined : `True peak limit ${formatPresetPeakDbtp(marker)}`,
     };
   }, [analysisMode, currentTarget, readyJobs]);
 
@@ -883,6 +868,7 @@ export const CompareStudio = memo(function CompareStudio({
           job: hottestPeakJob,
           metricText: hottestPeakJob ? formatPeakDbtp(hottestPeakJob.result.metrics.truePeakDbtp) : null,
           emptyHint: "Waiting for completed files",
+          overLimit: hottestPeakJob != null && isTruePeakOverLimit(hottestPeakJob.result.metrics.truePeakDbtp, hottestPeakJob.result.target),
         },
         {
           key: "widest",
@@ -893,7 +879,7 @@ export const CompareStudio = memo(function CompareStudio({
         },
         {
           key: "largest-move",
-          label: "Largest move",
+          label: "Largest suggested gain",
           job: largestMoveJob,
           metricText: largestMoveJob ? formatRelativeDb(largestMoveJob.result.metrics.targetDeltaDb) : null,
           emptyHint: "Waiting for completed files",
@@ -960,14 +946,14 @@ export const CompareStudio = memo(function CompareStudio({
         <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-[22px] border border-[var(--line)] bg-[var(--surface-1)] text-[var(--muted)]">
           <BarChart3 className="h-7 w-7" aria-hidden="true" />
         </div>
-        <h2 className="mt-5 text-2xl font-semibold text-[var(--ink)]">Compare opens as soon as files finish</h2>
+        <h2 className="mt-5 text-2xl font-semibold text-[var(--ink)]">Nothing to compare yet</h2>
         <p className="mt-3 text-sm leading-6 text-[var(--muted)]">
-          Cards, reference deltas, and the comparison table open once the first file finishes.
+          Files appear here as they finish.
         </p>
         {onOpenQueue ? (
           <Button type="button" size="sm" variant="secondary" onClick={onOpenQueue} className="mt-5">
             <AudioLines className="h-4 w-4" aria-hidden="true" />
-            Open queue
+            Go to files
           </Button>
         ) : null}
       </Card>
@@ -985,7 +971,9 @@ export const CompareStudio = memo(function CompareStudio({
                 {numberFormatter.format(unverifiedCount)} unverified imported result{unverifiedCount === 1 ? "" : "s"}
               </div>
               <div className="mt-1">
-                Imported measurements can be reviewed here, but they are not trusted for compliance or delivery decisions until the source audio is re-analyzed.
+                {unverifiedCount === 1
+                  ? "It came from a session file, so TruePeak can't confirm it. Add the audio file again before you rely on it for delivery."
+                  : "They came from a session file, so TruePeak can't confirm them. Add the audio files again before you rely on them for delivery."}
               </div>
             </div>
           </div>
@@ -998,49 +986,41 @@ export const CompareStudio = memo(function CompareStudio({
           batch routinely has one file win every category. */}
       <details className="group rounded-[22px] border border-[var(--line)]/70 bg-[var(--surface-1)]/40 open:bg-transparent">
         <summary className="cursor-pointer rounded-[22px] px-4 py-3 text-sm font-semibold text-[var(--ink)] focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-[var(--accent)] group-open:rounded-b-none group-open:border-b group-open:border-[var(--line)]/70">
-          Batch snapshot &amp; statistics
+          Batch statistics
           <span className="ml-2 font-normal text-[var(--muted)]">
-            Superlatives, decoder mix, and per-file batch range
+            Highest and lowest readings, and each file on a scale
           </span>
         </summary>
         <div className="space-y-6 p-4 pt-4">
       <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-6">
         {superlativeTiles.map((tile) => (
-          <CompareMetricTile key={tile.key} label={tile.label} value={tile.value} hint={tile.hint} accent={tile.accent} />
+          <SessionMetricTile key={tile.key} label={tile.label} value={tile.value} hint={tile.overLimit ? <>{tile.hint}<span className="block font-medium text-[var(--danger)]">Over limit</span></> : tile.hint} accent={tile.accent} />
         ))}
-        <CompareMetricTile label="Integrated spread" value={integratedSpread == null ? "n/a" : formatDb(integratedSpread, "LU")} hint="Window between the quietest and loudest completed files" />
+        <SessionMetricTile label="Integrated spread" value={integratedSpread == null ? "n/a" : formatDb(integratedSpread, "LU")} hint="From the quietest file to the loudest" />
       </div>
 
-      <div className="grid gap-6 xl:grid-cols-[minmax(320px,0.72fr)_minmax(0,1.28fr)]">
+      <div className="grid grid-cols-[minmax(0,1fr)] gap-6 xl:grid-cols-[minmax(320px,0.72fr)_minmax(0,1.28fr)]">
         <Card className="p-5 sm:p-6">
-          <div className="flex items-center gap-3 text-[var(--muted)]">
+          <div className="flex items-center gap-3">
             {analysisMode === "targeted" ? (
-              <Target className="h-5 w-5 text-[var(--accent)]" aria-hidden="true" />
+              <Target className="h-5 w-5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
             ) : (
-              <Waves className="h-5 w-5 text-[var(--accent)]" aria-hidden="true" />
+              <Waves className="h-5 w-5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
             )}
-            <div className="text-[0.6875rem] uppercase tracking-[0.18em]">Batch snapshot</div>
+            <h2 className="text-2xl font-semibold text-[var(--ink)]">Batch summary</h2>
           </div>
-          <h2 className="mt-3 text-2xl font-semibold text-[var(--ink)]">What stands out in this batch</h2>
           <div className="mt-5 space-y-3">
             {analysisMode === "targeted" ? (
               <>
                 <div className="rounded-[20px] border border-[var(--line)] bg-[var(--surface-1)] p-4 text-sm leading-6 text-[var(--muted)]">
-                  <div className="font-semibold text-[var(--ink)]">{numberFormatter.format(complianceCounts["on-target"])} {complianceCounts["on-target"] === 1 ? "file is" : "files are"} already inside the target window.</div>
+                  <div className="font-semibold text-[var(--ink)]">{numberFormatter.format(complianceCounts["on-target"])} {complianceCounts["on-target"] === 1 ? "file is" : "files are"} on target.</div>
                   <div className="mt-1">
-                    {numberFormatter.format(attentionJobs.length)}{" "}
-                    {attentionJobs.length === 1
-                      ? "file needs attention because it is outside the target window or has no valid integrated reading."
-                      : "files need attention because they are outside the target window or have no valid integrated reading."}
+                    {numberFormatter.format(attentionJobs.length)} {attentionJobs.length === 1 ? "needs" : "need"} attention.
                   </div>
                 </div>
                 <div className="rounded-[20px] border border-[var(--line)] bg-[var(--surface-1)] p-4 text-sm leading-6 text-[var(--muted)]">
                   <div className="font-semibold text-[var(--ink)]">Decoder mix</div>
                   <div className="mt-1">{decoderSummary}</div>
-                </div>
-                <div className="rounded-[20px] border border-[var(--line)] bg-[var(--surface-1)] p-4 text-sm leading-6 text-[var(--muted)]">
-                  <div className="font-semibold text-[var(--ink)]">Reference suggestion</div>
-                  <div className="mt-1">{closestToTargetJob ? `${closestToTargetJob.fileName} sits closest to the current target, so it makes a good anchor for the rest of the batch.` : "Pick a completed file to anchor the delta view."}</div>
                 </div>
                 {attentionJobs.length ? (
                   <div className="tone-warning rounded-[20px] border p-4 text-sm leading-6">
@@ -1048,7 +1028,7 @@ export const CompareStudio = memo(function CompareStudio({
                       <CircleAlert className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
                       <div>
                         <div className="font-semibold text-[var(--ink)]">Suggested next step</div>
-                        <div className="mt-1">Use the status board to separate target adjustments from files whose integrated reading is unavailable. Re-analyze unavailable or unverified sources before relying on a delivery decision.</div>
+                        <div className="mt-1">Open Status board to see what each file needs.</div>
                       </div>
                     </div>
                   </div>
@@ -1060,30 +1040,26 @@ export const CompareStudio = memo(function CompareStudio({
                   <div className="font-semibold text-[var(--ink)]">Decoder mix</div>
                   <div className="mt-1">{decoderSummary}</div>
                 </div>
-                <div className="rounded-[20px] border border-[var(--line)] bg-[var(--surface-1)] p-4 text-sm leading-6 text-[var(--muted)]">
-                  <div className="font-semibold text-[var(--ink)]">Loudness spread</div>
-                  <div className="mt-1">The batch spans {integratedSpread == null ? "n/a" : formatDb(integratedSpread, "LU")}. Use the cards for a quick triage, then open the table if you need denser side-by-side numbers.</div>
-                </div>
-                <div className="rounded-[20px] border border-[var(--line)] bg-[var(--surface-1)] p-4 text-sm leading-6 text-[var(--muted)]">
-                  <div className="font-semibold text-[var(--ink)]">Reference suggestion</div>
-                  <div className="mt-1">Choose any steady, representative file when you want delta cards. Leaving reference off keeps the compare view focused on raw measurements.</div>
-                </div>
+                {integratedSpread == null ? null : (
+                  <div className="rounded-[20px] border border-[var(--line)] bg-[var(--surface-1)] p-4 text-sm leading-6 text-[var(--muted)]">
+                    <div className="font-semibold text-[var(--ink)]">Loudness spread</div>
+                    <div className="mt-1">The batch spans {formatDb(integratedSpread, "LU")}.</div>
+                  </div>
+                )}
               </>
             )}
           </div>
         </Card>
 
         <Card className="p-5 sm:p-6">
-          <div className="flex items-center gap-3 text-[var(--muted)]">
-            <BarChart3 className="h-5 w-5 text-[var(--accent)]" aria-hidden="true" />
-            <div className="text-[0.6875rem] uppercase tracking-[0.18em]">Batch range</div>
+          <div className="flex items-center gap-3">
+            <BarChart3 className="h-5 w-5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
+            <h2 className="text-2xl font-semibold text-[var(--ink)]">Each file against the batch</h2>
           </div>
-          <h2 className="mt-3 text-2xl font-semibold text-[var(--ink)]">See each file against the batch</h2>
-          <p className="mt-2 text-sm leading-6 text-[var(--muted)]">
-            {analysisMode === "targeted"
-              ? `Use this to see where files sit against the current target and ceiling without scanning the full table. Peak spread across finished files: ${peakSpread == null ? "n/a" : formatDb(peakSpread, "dBTP")}.`
-              : `Use this to see how loudness and peak values cluster before deciding whether a target is needed. Peak spread across finished files: ${peakSpread == null ? "n/a" : formatDb(peakSpread, "dBTP")}.`}
-          </p>
+          {/* Left out under a filter: the span covers every file, not only those listed. */}
+          {peakSpread != null && sortedJobs.length === readyJobs.length ? (
+            <p className="mt-2 text-sm leading-6 text-[var(--muted)]">True peaks span {formatDb(peakSpread, "dB")} across these files.</p>
+          ) : null}
           {/* The lane list used to silently slice to 8 files with no
               indication anything was hidden - UX-011 asks for the count,
               the selection rule, and a way to see the rest. */}
@@ -1101,10 +1077,10 @@ export const CompareStudio = memo(function CompareStudio({
             {topLaneJobs.map((job) => {
               const badges = describeResultBadges(job, analysisMode, true);
               return (
-                  <div key={job.id} className="min-w-0 overflow-hidden rounded-[22px] border border-[var(--line)] bg-[var(--surface-1)] p-4 [content-visibility:auto] [contain-intrinsic-size:auto_none_auto_180px]">
+                  <div key={job.replacedJobId ?? job.id} className="min-w-0 overflow-hidden rounded-[22px] border border-[var(--line)] bg-[var(--surface-1)] p-4 [content-visibility:auto] [contain-intrinsic-size:auto_none_auto_180px]">
                   <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
                     <div className="min-w-0">
-                      <div dir="auto" className="break-words text-sm font-semibold text-[var(--ink)]">{job.fileName}</div>
+                      <div dir="auto" className="break-words text-left text-sm font-semibold text-[var(--ink)]">{job.fileName}</div>
                       <div className="mt-2 flex flex-wrap items-center gap-2">
                         {badges.map((badge) => (
                           <Badge
@@ -1117,11 +1093,11 @@ export const CompareStudio = memo(function CompareStudio({
                         <Badge className="border-[var(--line)] bg-[var(--surface-0)] text-[var(--muted)]">{formatDuration(job.result.metadata.durationSeconds)}</Badge>
                       </div>
                     </div>
-                    <Button type="button" size="sm" variant="ghost" onClick={() => onOpenJob(job.id)} aria-label={`Inspect ${job.fileName}`}>
+                    <Button type="button" size="sm" variant="ghost" onClick={() => onOpenJob(job.id)} aria-label={`Inspect ${job.fileName}`} className="self-start">
                       Inspect
                     </Button>
                   </div>
-                  <div className="mt-4 grid gap-4 xl:grid-cols-2">
+                  <div className="mt-4 grid gap-x-8 gap-y-4 xl:grid-cols-2">
                     {integratedRange && job.result.metrics.integratedValid !== false ? (
                       <RangeLane label="Integrated" valueLabel={formatIntegratedLufs(job.result.metrics)} minLabel={formatLufs(integratedRange.min)} maxLabel={formatLufs(integratedRange.max)} valuePercent={axisPercent(job.result.metrics.integratedLufs, integratedRange.min, integratedRange.max)} markerPercent={integratedRange.marker == null ? undefined : axisPercent(integratedRange.marker, integratedRange.min, integratedRange.max)} markerLabel={integratedRange.label} toneClassName="bg-[var(--accent)]" />
                     ) : job.result.metrics.integratedValid === false ? (
@@ -1130,7 +1106,7 @@ export const CompareStudio = memo(function CompareStudio({
                       </div>
                     ) : null}
                     {truePeakRange ? (
-                      <RangeLane label="True peak" valueLabel={formatPeakDbtp(job.result.metrics.truePeakDbtp)} minLabel={formatPeakDbtp(truePeakRange.min)} maxLabel={formatPeakDbtp(truePeakRange.max)} valuePercent={axisPercent(job.result.metrics.truePeakDbtp, truePeakRange.min, truePeakRange.max)} markerPercent={truePeakRange.marker == null ? undefined : axisPercent(truePeakRange.marker, truePeakRange.min, truePeakRange.max)} markerLabel={truePeakRange.label} toneClassName="bg-[var(--chart-truepeak)]" />
+                      <RangeLane label="True peak" valueLabel={formatPeakDbtp(job.result.metrics.truePeakDbtp)} minLabel={formatPeakDbtp(truePeakRange.min)} maxLabel={formatPeakDbtp(truePeakRange.max)} valuePercent={isSilencePeak(job.result.metrics.truePeakDbtp) ? undefined : axisPercent(job.result.metrics.truePeakDbtp, truePeakRange.min, truePeakRange.max)} markerPercent={truePeakRange.marker == null ? undefined : axisPercent(truePeakRange.marker, truePeakRange.min, truePeakRange.max)} markerLabel={truePeakRange.label} toneClassName="bg-[var(--chart-truepeak)]" overCeiling={analysisMode === "targeted" && isTruePeakOverLimit(job.result.metrics.truePeakDbtp, job.result.target)} />
                     ) : null}
                   </div>
                 </div>
@@ -1145,8 +1121,7 @@ export const CompareStudio = memo(function CompareStudio({
       <Card className="p-5 sm:p-6">
         <div className="flex flex-col gap-5 xl:flex-row xl:items-end xl:justify-between">
           <div className="min-w-0">
-            <div className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">Compare</div>
-            <h2 className="mt-2 text-2xl font-semibold text-[var(--ink)]">Choose a view for this batch</h2>
+            <h2 className="text-2xl font-semibold text-[var(--ink)]">Compare</h2>
             <p className="mt-2 max-w-3xl text-sm leading-6 text-[var(--muted)]">{availableViews.find((view) => view.id === compareView)?.description}</p>
           </div>
           <div className="flex flex-wrap gap-2" role="group" aria-label="Choose compare view">
@@ -1158,53 +1133,48 @@ export const CompareStudio = memo(function CompareStudio({
           </div>
         </div>
 
-        <div className="mt-5 grid gap-4 xl:grid-cols-[minmax(0,0.86fr)_minmax(0,1.14fr)]">
-          <div className="rounded-[22px] border border-[var(--line)] bg-[var(--surface-1)] p-4">
-            <div className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">Filter</div>
-            <div role="group" aria-label="Filter compare items" className="mt-3 flex flex-wrap gap-2">
-              {(analysisMode === "targeted" ? COMPARE_FILTERS : [{ id: "all", label: "All" }]).map((filter) => (
-                <Button key={filter.id} ref={filter.id === "all" ? allFilterButtonRef : undefined} type="button" size="sm" variant={compareFilter === filter.id ? "primary" : "secondary"} aria-pressed={compareFilter === filter.id} className={FORCED_COLORS_PRESSED} onClick={() => onCompareFilterChange(filter.id as CompareFilter)}>
-                  {filter.label}
-                  {analysisMode === "targeted" ? <span className="text-[0.6875rem]">{numberFormatter.format(filterCounts[filter.id as CompareFilter])}</span> : null}
-                </Button>
-              ))}
-            </div>
-            <p className="mt-3 text-sm leading-6 text-[var(--muted)]">
-              {analysisMode === "targeted" ? "Filter down to files already in range or the ones that still need attention." : "In Measure only, the full batch stays visible unless you choose a reference or another view."}
-            </p>
-          </div>
-          <div className="rounded-[22px] border border-[var(--line)] bg-[var(--surface-1)] p-4">
-            {compareView === "reference" || compareView === "table" ? (
-              <>
+        {analysisMode === "targeted" || hasReferencePicker ? (
+          <div className={cn("mt-5 grid grid-cols-[minmax(0,1fr)] gap-4", analysisMode === "targeted" && hasReferencePicker && "xl:grid-cols-[minmax(0,0.86fr)_minmax(0,1.14fr)]")}>
+            {analysisMode === "targeted" ? (
+              <div className="rounded-[22px] border border-[var(--line)] bg-[var(--surface-1)] p-4">
+                <div className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">Filter</div>
+                <div role="group" aria-label="Filter compare items" className="mt-3 flex flex-wrap gap-2">
+                  {COMPARE_FILTERS.map((filter) => (
+                    <Button key={filter.id} ref={filter.id === "all" ? allFilterButtonRef : undefined} type="button" size="sm" variant={compareFilter === filter.id ? "primary" : "secondary"} aria-pressed={compareFilter === filter.id} className={FORCED_COLORS_PRESSED} onClick={() => onCompareFilterChange(filter.id)}>
+                      {filter.label}
+                      <span className="text-[0.6875rem]">{numberFormatter.format(filterCounts[filter.id])}</span>
+                    </Button>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+            {hasReferencePicker ? (
+              <div className="rounded-[22px] border border-[var(--line)] bg-[var(--surface-1)] p-4">
                 <div className="flex items-center gap-3 text-[var(--muted)]">
                   <ArrowRightLeft className="h-4 w-4 text-[var(--accent)]" aria-hidden="true" />
                   <div className="text-[0.6875rem] uppercase tracking-[0.18em]">Reference</div>
                 </div>
                 <div className="mt-3 flex flex-col gap-3 xl:flex-row xl:items-center">
                   <label htmlFor="compare-reference" className="sr-only">Choose a reference file</label>
-                  <select ref={referenceSelectRef} id="compare-reference" name="compare-reference" value={referenceJob?.id ?? "none"} onChange={(event) => onReferenceIdChange(event.target.value === "none" ? null : event.target.value)} className="w-full rounded-full border border-[var(--control-line)] bg-[var(--surface-0)] px-4 py-3 text-sm text-[var(--ink)] focus-visible:outline-hidden transition-[border-color,background-color] duration-200 ease-out focus:border-[var(--accent)] focus-visible:ring-2 focus-visible:ring-[var(--accent)] xl:max-w-md">
+                  {/* contain-paint: in Safari a long file name inside the closed
+                      select widens the page. */}
+                  <select ref={referenceSelectRef} id="compare-reference" name="compare-reference" value={referenceJob?.id ?? "none"} onChange={(event) => onReferenceIdChange(event.target.value === "none" ? null : event.target.value)} className="w-full contain-paint rounded-full border border-[var(--control-line)] bg-[var(--surface-0)] px-4 py-3 text-sm text-[var(--ink)] focus-visible:outline-hidden transition-[border-color,background-color] duration-200 ease-out focus:border-[var(--accent)] focus-visible:ring-2 focus-visible:ring-[var(--accent)] xl:min-w-0 xl:max-w-md xl:flex-1">
                     <option value="none">No reference</option>
                     {readyJobs.map((job) => (
-                      <option key={job.id} value={job.id}>{job.fileName}</option>
+                      <option key={job.replacedJobId ?? job.id} value={job.id}>{job.fileName}</option>
                     ))}
                   </select>
-                  <div className="flex flex-wrap gap-2">
+                  <div className="flex flex-wrap gap-2 xl:shrink-0 xl:flex-nowrap">
                     {selectedCompletedJob ? <Button type="button" size="sm" variant="secondary" onClick={() => onReferenceIdChange(selectedCompletedJob.id)} aria-label={`Use selected file as reference: ${selectedCompletedJob.fileName}`}>Use selected</Button> : null}
                     {analysisMode === "targeted" && closestToTargetJob && closestToTargetJob.id !== selectedCompletedJob?.id ? <Button type="button" size="sm" variant="secondary" onClick={() => onReferenceIdChange(closestToTargetJob.id)} aria-label={`Use closest match as reference: ${closestToTargetJob.fileName}`}>Use closest match</Button> : null}
                     <Button type="button" size="sm" variant="ghost" onClick={() => onReferenceIdChange(null)}>Clear</Button>
                   </div>
                 </div>
               {referenceJob ? <p className="mt-3 break-words text-sm leading-6 text-[var(--muted)]">Reference file: <span className="font-semibold text-[var(--ink)]">{referenceJob.fileName}</span> at {formatIntegratedLufs(referenceJob.result.metrics)} and {formatPeakDbtp(referenceJob.result.metrics.truePeakDbtp)}.</p> : <p className="mt-3 text-sm leading-6 text-[var(--muted)]">No reference is selected. Delta columns stay hidden until you choose one.</p>}
-              </>
-            ) : (
-              <>
-                <div className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">View guide</div>
-                <h3 className="mt-3 text-lg font-semibold text-[var(--ink)]">{compareView === "board" ? "Group the batch by likely action" : "Use cards for fast triage"}</h3>
-                <p className="mt-2 text-sm leading-6 text-[var(--muted)]">{compareView === "board" ? "The board groups files by the next likely move, which is helpful once larger sessions mix on-target and problematic masters." : "Cards give you more context than the table without locking the whole batch to a single reference."}</p>
-              </>
-            )}
+              </div>
+            ) : null}
           </div>
-        </div>
+        ) : null}
 
         <div className="mt-5 flex flex-wrap gap-2" role="group" aria-label="Sort compare items">
           {availableSorts.map((option) => (
@@ -1246,10 +1216,10 @@ export const CompareStudio = memo(function CompareStudio({
         {sortedJobs.length ? (
           <>
             {compareView === "cards" ? (
-              <div className="mt-5 grid gap-4 xl:grid-cols-2">
+              <div className="mt-5 grid gap-4 lg:grid-cols-2">
                 {visibleJobs.map((job, index) => (
                   <CompareRankedCard
-                    key={job.id}
+                    key={job.replacedJobId ?? job.id}
                     job={job}
                     rank={index + 1}
                     isSelected={selectedJobId === job.id}
@@ -1267,7 +1237,7 @@ export const CompareStudio = memo(function CompareStudio({
                   <Card key={group.state} className="min-w-0 overflow-hidden border-[var(--line)] bg-[var(--surface-1)] p-4">
                     <div className="flex items-start justify-between gap-3">
                       <div>
-                        <Badge className={group.state === "integrated-unavailable" ? "tone-warning" : complianceToneClass(group.state)}>{group.label}</Badge>
+                        <Badge className={group.state === "incomplete" || group.state === "integrated-unavailable" ? "tone-warning" : complianceToneClass(group.state)}>{group.label}</Badge>
                         <p className="mt-3 text-sm leading-6 text-[var(--muted)]">{group.description}</p>
                       </div>
                       <div className="text-2xl font-semibold tabular-nums text-[var(--ink)]">{numberFormatter.format(group.jobs.length)}</div>
@@ -1280,7 +1250,7 @@ export const CompareStudio = memo(function CompareStudio({
                             session had no way to bound this column at all. */}
                         {(showAllCompareJobs ? group.jobs : group.jobs.slice(0, MAIN_VIEW_PAGE_SIZE)).map((job) => (
                           <CompareBoardCard
-                            key={job.id}
+                            key={job.replacedJobId ?? job.id}
                             job={job}
                             isSelected={selectedJobId === job.id}
                             onOpenJob={onOpenJob}
@@ -1292,7 +1262,7 @@ export const CompareStudio = memo(function CompareStudio({
                           </p>
                         ) : null}
                       </div>
-                    ) : <div className="mt-4 rounded-[18px] border border-dashed border-[var(--line)] bg-[var(--surface-0)] px-4 py-5 text-sm leading-6 text-[var(--muted)]">No files land in this state for the current filter.</div>}
+                    ) : <div className="mt-4 rounded-[18px] border border-dashed border-[var(--line)] bg-[var(--surface-0)] px-4 py-5 text-sm leading-6 text-[var(--muted)]">No files</div>}
                   </Card>
                 ))}
               </div>
@@ -1303,7 +1273,7 @@ export const CompareStudio = memo(function CompareStudio({
                 <div className="mt-5 grid gap-4 xl:grid-cols-2">
                   {visibleJobs.map((job) => (
                     <CompareReferenceCard
-                      key={job.id}
+                      key={job.replacedJobId ?? job.id}
                       job={job}
                       referenceJob={referenceJob}
                       analysisMode={analysisMode}
@@ -1346,10 +1316,10 @@ export const CompareStudio = memo(function CompareStudio({
                   row is its own memoized component (CompareTableMobileRow /
                   CompareTableDesktopRow) so an unrelated job's progress tick
                   does not force every row to redo that derivation. */}
-              <div className="mt-5 grid grid-cols-[minmax(0,1fr)] gap-3 md:hidden">
+              <div className="mt-5 grid grid-cols-[minmax(0,1fr)] gap-3 md:grid-cols-2 lg:hidden">
                 {visibleJobs.map((job) => (
                   <CompareTableMobileRow
-                    key={job.id}
+                    key={job.replacedJobId ?? job.id}
                     job={job}
                     referenceJob={referenceJob}
                     isSelected={selectedJobId === job.id}
@@ -1358,8 +1328,8 @@ export const CompareStudio = memo(function CompareStudio({
                   />
                 ))}
               </div>
-              <div className="mt-5 hidden overflow-x-auto md:block">
-                <table className="w-full min-w-[640px] border-separate border-spacing-y-3 text-sm lg:min-w-[760px] xl:min-w-[860px]">
+              <div className="mt-5 hidden overflow-x-auto lg:block">
+                <table className="w-full min-w-[760px] border-separate border-spacing-y-3 text-sm xl:min-w-[860px]">
                   <caption className="sr-only">
                     Comparison table for {visibleJobs.length === sortedJobs.length ? `${sortedJobs.length} file${sortedJobs.length === 1 ? "" : "s"}` : `${visibleJobs.length} of ${sortedJobs.length} files`}, sorted by {sortLabel} (
                     {formatSortDirection(compareDirection).toLowerCase()}){referenceJob ? `, relative to reference file ${referenceJob.fileName}` : ""}.
@@ -1372,20 +1342,20 @@ export const CompareStudio = memo(function CompareStudio({
                   <thead>
                     <tr className="text-left text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">
                       <th scope="col" className="sticky top-0 bg-[var(--surface-0)]/95 px-4 py-2 backdrop-blur">File</th>
-                      <th scope="col" className="sticky top-0 bg-[var(--surface-0)]/95 px-4 py-2 backdrop-blur">Integrated</th>
-                      {referenceJob ? <th scope="col" className="sticky top-0 bg-[var(--surface-0)]/95 px-4 py-2 backdrop-blur">Vs ref</th> : null}
-                      {analysisMode === "targeted" ? <th scope="col" className="sticky top-0 bg-[var(--surface-0)]/95 px-4 py-2 backdrop-blur">Gain</th> : null}
-                      <th scope="col" className="sticky top-0 bg-[var(--surface-0)]/95 px-4 py-2 backdrop-blur">True peak</th>
-                      <th scope="col" className="sticky top-0 hidden bg-[var(--surface-0)]/95 px-4 py-2 backdrop-blur md:table-cell">LRA</th>
-                      <th scope="col" className="sticky top-0 hidden bg-[var(--surface-0)]/95 px-4 py-2 backdrop-blur xl:table-cell">Duration</th>
+                      <th scope="col" className="sticky top-0 bg-[var(--surface-0)]/95 px-4 py-2 text-right backdrop-blur">Integrated</th>
+                      {referenceJob ? <th scope="col" className="sticky top-0 bg-[var(--surface-0)]/95 px-4 py-2 text-right backdrop-blur">Vs ref</th> : null}
+                      {analysisMode === "targeted" ? <th scope="col" className="sticky top-0 bg-[var(--surface-0)]/95 px-4 py-2 text-right backdrop-blur">Gain</th> : null}
+                      <th scope="col" className="sticky top-0 bg-[var(--surface-0)]/95 px-4 py-2 text-right backdrop-blur">True peak</th>
+                      <th scope="col" className="sticky top-0 bg-[var(--surface-0)]/95 px-4 py-2 text-right backdrop-blur">LRA</th>
+                      <th scope="col" className="sticky top-0 hidden bg-[var(--surface-0)]/95 px-4 py-2 text-right backdrop-blur xl:table-cell">Duration</th>
                       <th scope="col" className="sticky top-0 hidden bg-[var(--surface-0)]/95 px-4 py-2 backdrop-blur 2xl:table-cell">Decoder</th>
-                      <th scope="col" className="sticky top-0 bg-[var(--surface-0)]/95 px-4 py-2 backdrop-blur">Inspect</th>
+                      <th scope="col" className="sticky top-0 bg-[var(--surface-0)]/95 px-4 py-2 text-right backdrop-blur">Inspect</th>
                     </tr>
                   </thead>
                   <tbody>
                     {visibleJobs.map((job) => (
                       <CompareTableDesktopRow
-                        key={job.id}
+                        key={job.replacedJobId ?? job.id}
                         job={job}
                         referenceJob={referenceJob}
                         isSelected={selectedJobId === job.id}
@@ -1401,7 +1371,7 @@ export const CompareStudio = memo(function CompareStudio({
           </>
         ) : (
           <div className="mt-5 rounded-[22px] border border-dashed border-[var(--line)] bg-[var(--surface-1)] p-6 text-sm leading-6 text-[var(--muted)]">
-            <div>Nothing matches the current filter. Try a different filter or finish more files.</div>
+            <div>No files match this filter.</div>
             {analysisMode === "targeted" && compareFilter !== "all" ? (
               <Button
                 type="button"

@@ -2,15 +2,16 @@
 
 import { memo, useState } from "react";
 import { RefreshCcw, Square, Trash2 } from "lucide-react";
-import { getComplianceSummary, type ComplianceSummary } from "@/audio/compliance";
+import { getComplianceSummary, getShownGain, isTruePeakOverLimit, type ComplianceSummary } from "@/audio/compliance";
 import { formatDuration, formatIntegratedLufs, formatLoudnessRange, formatPeakDbtp, formatRelativeDb } from "@/lib/format";
-import { describeJobBadges, getJobErrorDisplay, getViewOnlyHint, type JobBadgeDescriptor, type JobErrorDisplay } from "@/lib/job-ui";
-import { isActiveJob, isIssueJob, isPausedAnalysisJob } from "@/lib/session-selectors";
+import { describeJobBadges, getJobErrorDisplay, type JobBadgeDescriptor, type JobErrorDisplay } from "@/lib/job-ui";
+import { currentJobId, isActiveJob, isIssueJob, isPausedAnalysisJob } from "@/lib/session-selectors";
 import { cn } from "@/lib/utils";
 import { useMediaQuery } from "@/hooks/use-media-query";
 import type { AnalysisJob, AnalysisMode } from "@/types/audio";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { MetricReading } from "@/components/metric-reading";
 import { Progress } from "@/components/ui/progress";
 import { keepRowActionFocus } from "@/components/advanced-queue-row";
 
@@ -47,10 +48,10 @@ interface JobRowModel {
   errorDisplay: JobErrorDisplay | null;
   isActive: boolean;
   isIssue: boolean;
-  viewOnlyHint: string | null;
   badges: JobBadgeDescriptor[];
   integratedDisplay: string;
   truePeakDisplay: string;
+  truePeakOverCeiling: boolean;
   gainDisplay: string;
   durationDisplay: string;
   loudnessRangeDisplay: string;
@@ -84,14 +85,54 @@ function buildJobRowModel(job: AnalysisJob, analysisMode: AnalysisMode): JobRowM
     errorDisplay,
     isActive,
     isIssue,
-    viewOnlyHint: getViewOnlyHint(job),
     badges: describeJobBadges(job, analysisMode).filter((badge) => badge.key !== "decoder"),
     integratedDisplay,
     truePeakDisplay: job.result ? formatPeakDbtp(job.result.metrics.truePeakDbtp) : "n/a",
-    gainDisplay: job.result ? formatRelativeDb(job.result.metrics.targetDeltaDb) : "n/a",
+    truePeakOverCeiling: analysisMode === "targeted" && job.result != null && isTruePeakOverLimit(job.result.metrics.truePeakDbtp, job.result.target),
+    gainDisplay: job.result ? formatRelativeDb(getShownGain(job.result).targetDeltaDb) : "n/a",
     durationDisplay: job.result ? formatDuration(job.result.metadata.durationSeconds) : "n/a",
     loudnessRangeDisplay: job.result ? formatLoudnessRange(job.result.metrics) : "n/a",
   };
+}
+
+// The badges, and the progress of a running file in the same block. The
+// progress takes the room that the later badges fill once the file is done:
+// beside the status where all of them fit on one line, on a second line where
+// they wrap. So a row keeps its height when its file finishes, and the rows
+// below it stay where they are. 26rem holds the longest verdict and target
+// label; basis-30 is the width of the "Measure only" badge.
+function JobStatus({
+  job,
+  model,
+  analysisMode,
+  className,
+}: Pick<SimpleRowProps, "job" | "analysisMode"> & { model: JobRowModel; className: string }) {
+  const targeted = analysisMode === "targeted";
+  return (
+    <div className={cn("@container", className)}>
+      <div
+        className={cn(
+          "flex flex-wrap content-start items-center gap-2",
+          targeted && !model.isIssue && "min-h-[3.875rem] @[26rem]:min-h-0",
+        )}
+      >
+        {model.badges.map((badge) => (
+          <Badge key={badge.key} className={badge.className}>
+            {badge.label}
+          </Badge>
+        ))}
+        {model.isActive ? (
+          <div className={cn("min-w-0 grow space-y-0.5", targeted ? "basis-full @[26rem]:basis-48" : "basis-30")}>
+            <div className="flex items-center justify-between gap-2 text-xs text-[var(--muted)]">
+              <span className="truncate">{job.progressLabel}</span>
+              <span className="tabular-nums">{Math.round(job.progressPercent * 100)}%</span>
+            </div>
+            <Progress className="h-1.5" value={job.progressPercent * 100} label={`${job.fileName}: ${job.progressLabel}`} />
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
 }
 
 // Rows are memoized individually: the jobs array gets a new identity on every
@@ -140,16 +181,7 @@ const SimpleQueueCard = memo(function SimpleQueueCard({
           {job.fileName}
         </div>
       </button>
-      <div className="mt-3 flex flex-wrap gap-2">
-        {model.badges.map((badge) => (
-          <Badge key={badge.key} className={badge.className}>
-            {badge.label}
-          </Badge>
-        ))}
-      </div>
-      {model.viewOnlyHint ? (
-        <p className="mt-3 text-xs leading-5 text-[var(--muted)]">{model.viewOnlyHint}</p>
-      ) : null}
+      <JobStatus job={job} model={model} analysisMode={analysisMode} className="mt-3" />
       <div className="mt-4 grid grid-cols-2 gap-3">
         <div>
           <div className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">Integrated</div>
@@ -157,7 +189,7 @@ const SimpleQueueCard = memo(function SimpleQueueCard({
         </div>
         <div>
           <div className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">True peak</div>
-          <div className="mt-1 font-semibold tabular-nums text-[var(--ink)]">{model.truePeakDisplay}</div>
+          <div className="mt-1 font-semibold tabular-nums text-[var(--ink)]"><MetricReading value={model.truePeakDisplay} overCeiling={model.truePeakOverCeiling} /></div>
         </div>
         {analysisMode === "targeted" ? (
           <div>
@@ -170,22 +202,13 @@ const SimpleQueueCard = memo(function SimpleQueueCard({
           <div className="mt-1 font-semibold tabular-nums text-[var(--ink)]">{model.durationDisplay}</div>
         </div>
       </div>
-      {model.isActive ? (
-        <div className="mt-4 space-y-2">
-          <div className="flex items-center justify-between gap-3 text-xs text-[var(--muted)]">
-            <span>{job.progressLabel}</span>
-            <span className="tabular-nums">{Math.round(job.progressPercent * 100)}%</span>
-          </div>
-          <Progress value={job.progressPercent * 100} label={`${job.fileName}: ${job.progressLabel}`} />
-        </div>
-      ) : null}
       {model.errorDisplay ? (
         <div className="mt-3 text-xs leading-5 text-[var(--danger)]">
           {model.errorDisplay.summary}
           {model.errorDisplay.detail ? (
             <details className="mt-2 rounded-[16px] border border-[var(--danger-line)] bg-[var(--danger-soft)] px-3 py-2 text-[0.6875rem] leading-5 text-[var(--ink)]">
               <summary className="cursor-pointer font-semibold uppercase tracking-[0.14em] text-[var(--danger)]">
-                Why it failed
+                Technical details
               </summary>
               <p className="mt-2 normal-case tracking-normal text-[var(--ink)]/75">{model.errorDisplay.detail}</p>
             </details>
@@ -239,9 +262,11 @@ const SimpleQueueRow = memo(function SimpleQueueRow({
       data-selected={selected}
       aria-current={selected ? "true" : undefined}
     >
-      <td className="px-5 py-4 align-top">
+      <th scope="row" className="px-5 py-4 text-left align-top font-normal">
         <div className="flex gap-3">
-          <div className={cn("mt-1 h-auto min-h-[54px] w-1.5 rounded-full", selected ? "bg-[var(--accent)] forced-colors:bg-[Highlight]" : "bg-transparent")} />
+          {/* Below lg the two buttons of a running row stack, and this holds
+              their height after Cancel is gone. */}
+          <div className={cn("mt-1 h-auto min-h-[54px] max-lg:min-h-[5.625rem] w-1.5 rounded-full", selected ? "bg-[var(--accent)] forced-colors:bg-[Highlight]" : "bg-transparent")} />
           <div className="min-w-0 flex-1">
             {/* The file name is this row's one row-navigation affordance
                 (UX-028): it doubles as "Inspect", so the actions cell only
@@ -255,39 +280,21 @@ const SimpleQueueRow = memo(function SimpleQueueRow({
               data-queue-nav="true"
               data-job-id={job.id}
               onClick={() => onOpenJob(job.id)}
-              className="w-full rounded-[10px] text-left focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              className="flex w-full items-start rounded-[10px] text-left focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
               aria-label={`Inspect ${job.fileName}`}
             >
-              <div dir="auto" className="max-w-[32rem] text-base font-semibold leading-7 break-words text-[var(--ink)]">
+              <div dir="auto" className="min-w-0 max-w-[32rem] text-left text-base font-semibold leading-7 break-words text-[var(--ink)]">
                 {job.fileName}
               </div>
             </button>
-            <div className="mt-2 flex flex-wrap gap-2">
-              {model.badges.map((badge) => (
-                <Badge key={badge.key} className={badge.className}>
-                  {badge.label}
-                </Badge>
-              ))}
-            </div>
-            {model.viewOnlyHint ? (
-              <p className="mt-2 max-w-[38rem] text-xs leading-5 text-[var(--muted)]">{model.viewOnlyHint}</p>
-            ) : null}
-            {model.isActive ? (
-              <div className="mt-3 space-y-2">
-                <div className="flex items-center justify-between gap-3 text-xs text-[var(--muted)]">
-                  <span>{job.progressLabel}</span>
-                  <span className="tabular-nums">{Math.round(job.progressPercent * 100)}%</span>
-                </div>
-                <Progress value={job.progressPercent * 100} label={`${job.fileName}: ${job.progressLabel}`} />
-              </div>
-            ) : null}
+            <JobStatus job={job} model={model} analysisMode={analysisMode} className="mt-2" />
             {model.errorDisplay ? (
               <div className="mt-3 text-xs leading-5 text-[var(--danger)]">
                 {model.errorDisplay.summary}
                 {model.errorDisplay.detail ? (
                   <details className="mt-2 rounded-[16px] border border-[var(--danger-line)] bg-[var(--danger-soft)] px-3 py-2 text-[0.6875rem] leading-5 text-[var(--ink)]">
                     <summary className="cursor-pointer font-semibold uppercase tracking-[0.14em] text-[var(--danger)]">
-                      Why it failed
+                      Technical details
                     </summary>
                     <p className="mt-2 normal-case tracking-normal text-[var(--ink)]/75">{model.errorDisplay.detail}</p>
                   </details>
@@ -296,23 +303,26 @@ const SimpleQueueRow = memo(function SimpleQueueRow({
             ) : null}
           </div>
         </div>
-      </td>
-      <td className="px-4 py-4 align-top whitespace-nowrap text-base font-semibold tabular-nums text-[var(--ink)]">
-        {model.integratedDisplay}
+      </th>
+      {/* Right-aligned with two decimals and one unit per column, so the
+          decimal points line up. leading-7 matches the file name's line. */}
+      <td className="px-4 py-4 text-right align-top text-base leading-7 font-semibold tabular-nums text-[var(--ink)]">
+        <MetricReading value={model.integratedDisplay} />
       </td>
       {analysisMode === "targeted" ? (
-        <td className="hidden px-4 py-4 align-top whitespace-nowrap font-semibold tabular-nums text-[var(--ink)] lg:table-cell">
-          {model.gainDisplay}
+        <td className="hidden px-4 py-4 text-right align-top leading-7 font-semibold tabular-nums text-[var(--ink)] lg:table-cell">
+          <MetricReading value={model.gainDisplay} />
         </td>
       ) : null}
-      <td className="px-4 py-4 align-top whitespace-nowrap font-semibold tabular-nums text-[var(--ink)]">
-        {model.truePeakDisplay}
+      <td className="px-4 py-4 text-right align-top leading-7 font-semibold tabular-nums text-[var(--ink)]">
+        <MetricReading value={model.truePeakDisplay} overCeiling={model.truePeakOverCeiling} />
       </td>
-      <td className="hidden px-4 py-4 align-top whitespace-nowrap font-semibold tabular-nums text-[var(--ink)] xl:table-cell">
-        {model.loudnessRangeDisplay}
+      <td className="hidden px-4 py-4 text-right align-top leading-7 font-semibold tabular-nums text-[var(--ink)] xl:table-cell">
+        <MetricReading value={model.loudnessRangeDisplay} />
       </td>
       <td className="px-5 py-4 align-top">
-        <div className="flex flex-wrap justify-end gap-1.5">
+        {/* The icon, not the button's padding, lines up with the heading. */}
+        <div className="-mt-1 -mr-3 flex flex-wrap justify-end gap-1.5">
           {/* One element for Retry and Cancel; see the card above. */}
           {model.isIssue || model.isActive ? (
             <Button
@@ -354,7 +364,8 @@ export const SimpleResultsTable = memo(function SimpleResultsTable({
   if (pagedSelectionId !== selectedJobId) {
     setPagedSelectionId(selectedJobId);
     const selectedPage = pageOfJob(jobs, selectedJobId);
-    if (selectedPage != null) {
+    // A file that took the selected row's place is not a new selection.
+    if (selectedPage != null && currentJobId(jobs, pagedSelectionId) !== selectedJobId) {
       setRequestedPage(selectedPage);
     }
   }
@@ -367,10 +378,10 @@ export const SimpleResultsTable = memo(function SimpleResultsTable({
   return (
     <div className="overflow-hidden rounded-[28px] border border-[var(--line)]/80 bg-[var(--surface-1)] shadow-[0_18px_44px_rgba(0,0,0,0.12)]">
       {!isDesktopQueue ? (
-      <div className="grid gap-3 p-3">
+      <div className="grid grid-cols-[minmax(0,1fr)] gap-3 p-3">
         {visibleJobs.map((job) => (
           <SimpleQueueCard
-            key={job.id}
+            key={job.replacedJobId ?? job.id}
             job={job}
             selected={job.id === selectedJobId}
             analysisMode={analysisMode}
@@ -386,15 +397,15 @@ export const SimpleResultsTable = memo(function SimpleResultsTable({
         <table className="w-full min-w-[640px] table-fixed text-sm lg:min-w-[760px] xl:min-w-[860px]">
           <caption className="sr-only">
             Analysis results {jobs.length > QUEUE_WINDOW_SIZE ? `${windowStart + 1} to ${windowEnd} of ` : "for "}{jobs.length} file{jobs.length === 1 ? "" : "s"} in this session,{" "}
-            {analysisMode === "targeted" ? "showing target compliance and gain" : "in measure-only mode"}.
+            {analysisMode === "targeted" ? "showing verdicts and suggested gain" : "in measure-only mode"}.
           </caption>
           <colgroup>
-            <col className="w-[48%]" />
-            <col className="w-[15%]" />
+            <col className="w-[42%] lg:w-[48%]" />
+            <col className="w-[20%] lg:w-[15%]" />
             {analysisMode === "targeted" ? <col className="hidden lg:table-column lg:w-[12%]" /> : null}
-            <col className="w-[15%]" />
-            <col className="hidden xl:table-column xl:w-[10%]" />
-            <col className="w-[14%]" />
+            <col className="w-[18%] lg:w-[15%]" />
+            <col className="hidden xl:table-column xl:w-[11%]" />
+            <col className="w-[14%] xl:w-[13%]" />
           </colgroup>
           {/* The header cells are sticky against the overflow-x wrapper, NOT
               the page: an ancestor with overflow-x:auto is a scroll container,
@@ -407,21 +418,21 @@ export const SimpleResultsTable = memo(function SimpleResultsTable({
           <thead>
             <tr className="border-b border-[var(--line)] text-left text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">
               <th scope="col" className="sticky top-0 bg-[var(--surface-1)]/96 px-5 py-4 backdrop-blur">File</th>
-              <th scope="col" className="sticky top-0 bg-[var(--surface-1)]/96 px-4 py-4 backdrop-blur">Integrated</th>
+              <th scope="col" className="sticky top-0 bg-[var(--surface-1)]/96 px-4 py-4 text-right backdrop-blur">Integrated</th>
               {analysisMode === "targeted" ? (
-                <th scope="col" className="sticky top-0 hidden bg-[var(--surface-1)]/96 px-4 py-4 backdrop-blur lg:table-cell">
+                <th scope="col" className="sticky top-0 hidden bg-[var(--surface-1)]/96 px-4 py-4 text-right backdrop-blur lg:table-cell">
                   Gain
                 </th>
               ) : null}
-              <th scope="col" className="sticky top-0 bg-[var(--surface-1)]/96 px-4 py-4 backdrop-blur">True peak</th>
-              <th scope="col" className="sticky top-0 hidden bg-[var(--surface-1)]/96 px-4 py-4 backdrop-blur xl:table-cell">LRA</th>
-              <th scope="col" className="sticky top-0 px-5 py-4 backdrop-blur bg-[var(--surface-1)]/96">Actions</th>
+              <th scope="col" className="sticky top-0 bg-[var(--surface-1)]/96 px-4 py-4 text-right backdrop-blur">True peak</th>
+              <th scope="col" className="sticky top-0 hidden bg-[var(--surface-1)]/96 px-4 py-4 text-right backdrop-blur xl:table-cell">LRA</th>
+              <th scope="col" className="sticky top-0 px-5 py-4 text-right backdrop-blur bg-[var(--surface-1)]/96">Actions</th>
             </tr>
           </thead>
           <tbody>
             {visibleJobs.map((job) => (
               <SimpleQueueRow
-                key={job.id}
+                key={job.replacedJobId ?? job.id}
                 job={job}
                 selected={job.id === selectedJobId}
                 analysisMode={analysisMode}
@@ -440,7 +451,7 @@ export const SimpleResultsTable = memo(function SimpleResultsTable({
           <span className="tabular-nums">
             Showing {numberFormatter.format(windowStart + 1)}–{numberFormatter.format(windowEnd)} of {numberFormatter.format(jobs.length)} files
           </span>
-          <div className="flex items-center gap-2" role="group" aria-label="Queue pages">
+          <div className="flex items-center gap-2" role="group" aria-label="File pages">
             {/* aria-disabled, not disabled: a native disabled button drops
                 keyboard focus to <body> the moment paging reaches a boundary,
                 so the buttons stay focusable and no-op instead. */}

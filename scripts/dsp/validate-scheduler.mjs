@@ -12,17 +12,19 @@ const { LaneReservations } = await import(
   "../../src/analysis/lane-reservations.ts"
 );
 const { runAnalysisJob } = await import("../../src/analysis/run-analysis-job.ts");
-const { JobStore } = await import("../../src/analysis/job-store.ts");
+const { createCountingSemaphore } = await import("../../src/audio/decode-window.ts");
+const { JobStore, throttleJobStore } = await import("../../src/analysis/job-store.ts");
 const {
   DEFAULT_DECODE_BUDGET,
   LARGE_MEMORY_DECODE_BUDGET,
   checkedDecodedBytes,
   classifyReservationContention,
   conservativeDecodePeakBytes,
+  decodePeakResidentBytes,
   resolveAdaptiveDecodeBudget,
   resolveDecodeBudget,
 } = await import("../../src/audio/decode-budget.ts");
-const { resolveAggregatePeakBytes, resolveLaneLimit } = await import(
+const { reserveDecodedAsset, resolveAggregatePeakBytes, resolveLaneLimit } = await import(
   "../../src/hooks/use-truepeak-analyzer.ts"
 );
 
@@ -448,7 +450,6 @@ test("a lower lane limit disposes idle lanes and lets busy lanes finish", () => 
     jobId: "busy-a",
     runToken: 1,
     reservation: {
-      plannedPeakBytes: 1,
       peakBytes: 1,
       exclusive: false,
       released: false,
@@ -582,7 +583,6 @@ test("a worker-route job passes through decoding before analyzing", async () => 
     jobId: "worker-route",
     runToken: 1,
     reservation: {
-      plannedPeakBytes: 1,
       peakBytes: 1,
       exclusive: false,
       released: false,
@@ -673,6 +673,281 @@ test("a worker-route job passes through decoding before analyzing", async () => 
       decodingCheckpoint.progressPercent <= 0.84,
     "the decoding checkpoint sits inside the decoder progress range",
   );
+});
+
+// ---------------------------------------------------------------------------
+// What a finished decode may cost against what its lease holds. These cases run
+// the real runAnalysisJob, LaneReservations and reserveDecodedAsset; only the
+// decoders are stand-ins.
+
+const PLANNED_FRAMES = 48_000;
+const WAV_HEADER_BYTES = 44;
+
+/**
+ * One file under test next to a "busy" job that holds another lane until
+ * `finishBusy` is called.
+ *
+ * @param {object} options
+ * @param {"browser" | "compatibility" | "native"} options.route the first route
+ * @param {number} options.decodedFrames what the decoders really produce
+ * @param {boolean} [options.browserFails]
+ */
+function besideBusyLane({ route, decodedFrames, browserFails = false }) {
+  const browserFirst = route === "browser";
+  /** @type {(result: import("../../src/analysis/scheduler-types.ts").DecodedWorkerResult) => void} */
+  let releaseBusy = () => {};
+  /** @type {string[]} */
+  const statuses = [];
+  /** @type {{ reservedPeakBytes: number, exclusive: boolean }[]} */
+  const analyzed = [];
+  const decodes = { browser: 0, worker: 0 };
+  /**
+   * @param {number} frameCount
+   * @returns {import("../../src/analysis/scheduler-types.ts").DecodedWorkerResult}
+   */
+  const workerResult = (frameCount) => {
+    const decodedBytes = checkedDecodedBytes(frameCount, 2);
+    return {
+      asset: makeDecodedAudioTransfer({
+        frameCount,
+        channelCount: 2,
+        sampleRate: 48_000,
+        durationSeconds: frameCount / 48_000,
+        channelBuffers: [new ArrayBuffer(decodedBytes / 2), new ArrayBuffer(decodedBytes / 2)],
+      }),
+      usage: {
+        sourceBytes: 1,
+        decodedBytes,
+        outputBytes: route === "native" ? null : decodedBytes + WAV_HEADER_BYTES,
+        channelCount: 2,
+        frameCount,
+        elapsedMs: 1,
+      },
+    };
+  };
+  class FakeOfflineAudioContext {
+    async decodeAudioData() {
+      decodes.browser += 1;
+      if (browserFails) throw new Error("Unable to decode audio data");
+      return {
+        numberOfChannels: 2,
+        length: decodedFrames,
+        sampleRate: 48_000,
+        duration: decodedFrames / 48_000,
+        getChannelData: () => new Float32Array(decodedFrames),
+      };
+    }
+  }
+  const windowDescriptor = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      setTimeout,
+      clearTimeout,
+      clearInterval,
+      OfflineAudioContext: FakeOfflineAudioContext,
+    },
+  });
+
+  const subject = harness([queuedJob("busy"), queuedJob("file")], {
+    laneLimit: 2,
+    browserFirst,
+    run: (target, activeLane, lease) => {
+      const { context, jobStore, laneByJob, reservations } = target;
+      /** @param {string} jobId @param {number} runToken */
+      const isJobRunCurrent = (jobId, runToken) =>
+        laneByJob.current.get(jobId)?.lease?.runToken === runToken;
+      return runAnalysisJob(
+        {
+          files: context.files,
+          resourcePlans: context.resourcePlans,
+          decodeBudget: context.decodeBudget,
+          heavyFileBytes: context.heavyFileBytes,
+          browserDecodeWindow: cell(createCountingSemaphore(2)),
+          settings: context.settings,
+          updateJobIfRunCurrent: (jobId, runToken, updater) => {
+            if (!isJobRunCurrent(jobId, runToken)) return;
+            context.updateJob(jobId, updater);
+            if (jobId === "file") {
+              statuses.push(
+                jobStore.getSnapshot().find((job) => job.id === jobId)?.status ?? "missing",
+              );
+            }
+          },
+          isJobRunCurrent,
+          releaseLane: reservations.releaseLane,
+          fillLanes: target.scheduler.fillLanes,
+          startBrowserDecodeHeartbeat: () => 0,
+          growLeasePeakReservation: reservations.growLeasePeakReservation,
+          decodeInWorker: async (_lane, { jobId }) => {
+            if (jobId === "busy") {
+              return new Promise((resolve) => {
+                releaseBusy = resolve;
+              });
+            }
+            decodes.worker += 1;
+            return workerResult(decodedFrames);
+          },
+          analyzeInWorker: async (_lane, { jobId, reservation }) => {
+            if (jobId === "file") {
+              analyzed.push({
+                reservedPeakBytes: target.reservedPeakBytes.current,
+                exclusive: reservation.exclusive,
+              });
+            }
+            return undefined;
+          },
+          validateDecodedAssetForLease: (validatedLane, validatedLease, asset, usage, byBrowser) =>
+            reserveDecodedAsset(
+              reservations,
+              context.decodeBudget.current,
+              validatedLane,
+              validatedLease,
+              asset,
+              usage,
+              byBrowser,
+            ),
+          resolveBrowserFirstRoute: () => browserFirst && lease.jobId === "file",
+          normalizeDecodeFailure: (message) => message,
+          isWorkerTransportError: () => false,
+          isCancellationReason: () => false,
+        },
+        activeLane,
+        lease,
+        null,
+        "measure-only",
+        "auto",
+      );
+    },
+  });
+  for (const id of ["busy", "file"]) {
+    subject.resourcePlans.current.set(
+      id,
+      knownStereoPlan(PLANNED_FRAMES, 48_000, route === "native"),
+    );
+  }
+  subject.scheduler.fillLanes();
+
+  return {
+    analyzed,
+    decodes,
+    statuses,
+    subject,
+    /** @param {JobStatus} status */
+    reaches: async (status) => {
+      for (let turn = 0; turn < 400 && statuses.at(-1) !== status; turn += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      assert.equal(statuses.at(-1), status);
+    },
+    finishBusy: async () => {
+      releaseBusy(workerResult(PLANNED_FRAMES));
+      await new Promise((resolve) => setImmediate(resolve));
+    },
+    restoreWindow: () => {
+      if (windowDescriptor) {
+        Object.defineProperty(globalThis, "window", windowDescriptor);
+      } else {
+        Reflect.deleteProperty(globalThis, "window");
+      }
+    },
+  };
+}
+
+const plannedBytes = checkedDecodedBytes(PLANNED_FRAMES, 2);
+const plannedBrowserPeak = decodePeakResidentBytes("browser", plannedBytes);
+const conservativePeak = conservativeDecodePeakBytes(DEFAULT_DECODE_BUDGET);
+
+test("a file the browser cannot decode is decoded once and beside other files", async () => {
+  const run = besideBusyLane({
+    route: "browser",
+    decodedFrames: PLANNED_FRAMES,
+    browserFails: true,
+  });
+  try {
+    await run.reaches("complete");
+    assert.ok(run.subject.laneByJob.current.has("busy"), "the other lane was busy throughout");
+    assert.deepEqual(run.decodes, { browser: 1, worker: 1 });
+    assert.ok(!run.statuses.includes("queued"), "it never went back to the queue");
+    assert.equal(run.subject.resourcePlans.current.get("file")?.kind, "known");
+    assert.equal(run.analyzed.length, 1);
+    assert.equal(run.analyzed[0].exclusive, false);
+    assert.ok(
+      run.analyzed[0].reservedPeakBytes >=
+        plannedBrowserPeak +
+          decodePeakResidentBytes(
+            "compatibility-worker",
+            plannedBytes,
+            plannedBytes + WAV_HEADER_BYTES,
+            1,
+          ),
+      "the aggregate held the larger decoder peak next to the busy lane",
+    );
+  } finally {
+    await run.finishBusy();
+    run.restoreWindow();
+  }
+  assert.equal(run.subject.reservedPeakBytes.current, 0, "every reservation was released");
+});
+
+for (const { label, options, pinnedRoute } of /** @type {const} */ ([
+  {
+    label: "browser",
+    options: { route: "browser", browserFails: false },
+    pinnedRoute: "browser-only",
+  },
+  {
+    label: "compatibility",
+    options: { route: "compatibility", browserFails: false },
+    pinnedRoute: "compatibility-only",
+  },
+  {
+    label: "compatibility after a failed browser decode",
+    options: { route: "browser", browserFails: true },
+    pinnedRoute: "compatibility-only",
+  },
+])) {
+  test(`a header that lies about its size still waits to run alone: ${label}`, async () => {
+    const run = besideBusyLane({ ...options, decodedFrames: PLANNED_FRAMES * 2 });
+    try {
+      await run.reaches("queued");
+      assert.equal(run.analyzed.length, 0, "nothing is measured beside the busy lane");
+      const plan = run.subject.resourcePlans.current.get("file");
+      assert.ok(plan?.kind === "escalated");
+      assert.equal(plan.route, pinnedRoute);
+      assert.equal(plan.exclusive, true);
+      assert.equal(plan.reservationPeakBytes, conservativePeak);
+
+      await run.finishBusy();
+      await run.reaches("complete");
+      assert.deepEqual(run.analyzed, [
+        { reservedPeakBytes: conservativePeak, exclusive: true },
+      ]);
+      assert.equal(run.subject.reservedPeakBytes.current, 0);
+    } finally {
+      run.restoreWindow();
+    }
+  });
+}
+
+test("a header that lies about its size on the native route reserves what it really used", async () => {
+  // The native parser holds one copy, so it is admitted with room for two and
+  // only a header off by more than that needs more. It does not run alone, but
+  // the batch total has to include it.
+  const run = besideBusyLane({ route: "native", decodedFrames: PLANNED_FRAMES * 3 });
+  try {
+    await run.reaches("complete");
+    assert.deepEqual(run.analyzed, [
+      {
+        reservedPeakBytes: plannedBrowserPeak + checkedDecodedBytes(PLANNED_FRAMES * 3, 2),
+        exclusive: false,
+      },
+    ]);
+  } finally {
+    await run.finishBusy();
+    run.restoreWindow();
+  }
+  assert.equal(run.subject.reservedPeakBytes.current, 0);
 });
 
 // ---------------------------------------------------------------------------
@@ -862,4 +1137,104 @@ test("small known-footprint files still fill every capable lane", () => {
   });
   assert.equal(hiRes.runCalls.length, 6);
   assert.ok(hiRes.reservedPeakBytes.current <= capableAggregate);
+});
+
+// ---------------------------------------------------------------------------
+// The job store as React sees it.
+
+/**
+ * A throttled view on a fake clock, with the ids each notification showed.
+ *
+ * @param {import("node:test").TestContext} t
+ */
+function watchedView(t) {
+  let now = 1000;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(performance, "now", () => now);
+  const store = new JobStore();
+  const view = throttleJobStore(store, 100);
+  /** @type {string[]} */
+  const shown = [];
+  const listener = () => shown.push(view.getSnapshot().map((job) => job.id).join(","));
+  return {
+    store,
+    view,
+    shown,
+    listener,
+    unsubscribe: view.subscribe(listener),
+    /** @param {string} id */
+    add: (id) => store.set((current) => [...current, queuedJob(id)]),
+    /** @param {number} ms */
+    wait: (ms) => {
+      now += ms;
+      t.mock.timers.tick(ms);
+    },
+  };
+}
+
+test("the job view shows the first change at once and a burst together", (t) => {
+  const { store, view, shown, add, wait } = watchedView(t);
+  add("a");
+  assert.deepEqual(shown, ["a"], "the first change does not wait");
+
+  add("b");
+  wait(40);
+  add("c");
+  add("d");
+  assert.deepEqual(shown, ["a"]);
+  assert.deepEqual(view.getSnapshot().map((job) => job.id), ["a"], "a render sees what was announced");
+  wait(59);
+  assert.deepEqual(shown, ["a"], "nothing more shows before the interval is over");
+  wait(1);
+  assert.deepEqual(shown, ["a", "a,b,c,d"], "the burst shows once, with its last state");
+  assert.equal(view.getSnapshot(), store.getSnapshot());
+
+  wait(500);
+  assert.equal(shown.length, 2, "a quiet store causes no render");
+  add("e");
+  assert.equal(shown.at(-1), "a,b,c,d,e", "after a pause the next change is immediate again");
+});
+
+test("the job view never drops the last change of a long run", (t) => {
+  const { store, view, shown, add, wait } = watchedView(t);
+  for (let index = 0; index < 200; index += 1) {
+    add(`job-${index}`);
+    wait(7);
+  }
+  wait(100);
+  assert.equal(view.getSnapshot(), store.getSnapshot());
+  assert.equal(view.getSnapshot().length, 200);
+  assert.ok(shown.length <= 16, `1.4 s of changes caused ${shown.length} renders`);
+});
+
+test("flushing the job view shows a user's change at once and only once", (t) => {
+  const { view, shown, add, wait } = watchedView(t);
+  add("a");
+  add("b");
+  view.flush();
+  assert.deepEqual(shown, ["a", "a,b"]);
+  view.flush();
+  wait(500);
+  assert.deepEqual(shown, ["a", "a,b"], "the pending timer went with it");
+  add("c");
+  add("d");
+  wait(100);
+  assert.deepEqual(shown, ["a", "a,b", "a,b,c", "a,b,c,d"]);
+});
+
+test("an unmounted job view stops, and a remounted one starts from the current jobs", (t) => {
+  const { store, view, shown, listener, unsubscribe, add, wait } = watchedView(t);
+  add("a");
+  add("b");
+  unsubscribe();
+  wait(500);
+  add("c");
+  assert.deepEqual(shown, ["a"], "neither the pending timer nor a new change reaches it");
+
+  // React compares the snapshot right after it subscribes, so it must be current.
+  view.subscribe(listener);
+  assert.equal(view.getSnapshot(), store.getSnapshot());
+  wait(500);
+  add("d");
+  assert.deepEqual(shown, ["a", "a,b,c,d"]);
 });

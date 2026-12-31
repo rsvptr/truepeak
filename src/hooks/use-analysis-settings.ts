@@ -1,10 +1,11 @@
 "use client";
 
-import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useState, useSyncExternalStore } from "react";
 import {
   applyDraft,
   cancelDraft,
   createDefaultTargetState,
+  describeTargetChange,
   draftStatusMessage,
   isDraftDirty,
   isDraftModified,
@@ -26,6 +27,9 @@ import {
 } from "@/lib/workspace-preferences";
 import type { AnalysisMode, DecodePreference, TargetPreset } from "@/types/audio";
 
+// Longer than a key repeat, so holding an arrow key counts as one choice.
+const TARGET_SETTLE_MS = 600;
+
 function readSettingsSnapshot() {
   const settings = readAnalysisSettingsPreference();
   return settings ? JSON.stringify(settings) : "";
@@ -46,7 +50,7 @@ export function useAnalysisSettings() {
     () => serializedSettings ? JSON.parse(serializedSettings) as WorkspaceAnalysisSettings : null,
     [serializedSettings],
   );
-  // Key the target on the five fields stateFromStoredSettings reads, so writing
+  // Key the target on the six fields stateFromStoredSettings reads, so writing
   // the decode preference or analysis mode keeps the same target object and
   // does not retarget (and rescore) every result.
   const hasStoredSettings = storedSettings != null;
@@ -54,6 +58,7 @@ export function useAnalysisSettings() {
   const storedCustomTargetLufs = storedSettings?.customTargetLufs;
   const storedCustomTruePeak = storedSettings?.customTruePeak;
   const storedTargetTolerance = storedSettings?.targetTolerance;
+  const storedCustomTolerance = storedSettings?.customTolerance;
   const storedCustomPolicy = storedSettings?.customPolicy;
   const storedTargetState = useMemo(
     () => hasStoredSettings
@@ -62,16 +67,21 @@ export function useAnalysisSettings() {
         customTargetLufs: storedCustomTargetLufs!,
         customTruePeak: storedCustomTruePeak!,
         targetTolerance: storedTargetTolerance!,
+        customTolerance: storedCustomTolerance,
         customPolicy: storedCustomPolicy!,
       })
       : createDefaultTargetState(),
-    [hasStoredSettings, storedPresetId, storedCustomTargetLufs, storedCustomTruePeak, storedTargetTolerance, storedCustomPolicy],
+    [hasStoredSettings, storedPresetId, storedCustomTargetLufs, storedCustomTruePeak, storedTargetTolerance, storedCustomTolerance, storedCustomPolicy],
   );
   const [targetOverride, setTargetOverride] = useState<TargetWorkspaceState | null>(null);
   const [analysisModeOverride, setAnalysisModeOverride] = useState<AnalysisMode | null>(null);
   const [decodePreferenceOverride, setDecodePreferenceOverride] = useState<DecodePreference | null>(null);
   const [recoveryWritesAllowed, setRecoveryWritesAllowed] = useState(true);
   const [settingsPersistenceIssue, setSettingsPersistenceIssue] = useState<string | null>(null);
+
+  // Counts the user's own target changes. A target restored from storage on
+  // load is not one, so it is never announced as a change.
+  const [targetChangeCount, setTargetChangeCount] = useState(0);
 
   const targetState = targetOverride ?? storedTargetState;
   const persistedAnalysisMode = analysisModeOverride ?? storedSettings?.analysisMode ?? "targeted";
@@ -91,10 +101,18 @@ export function useAnalysisSettings() {
     setSettingsPersistenceIssue(
       committed
         ? null
-        : "TruePeak could not save the active target and decoder settings. New results stay out of browser recovery until settings storage works again.",
+        : "TruePeak couldn't save your target and decoder settings in this browser, so new results won't come back after a reload. Export the session to keep them, or try saving again.",
     );
     return committed;
   }, []);
+
+  const commitTarget = useCallback((next: TargetWorkspaceState) => {
+    setTargetOverride(next);
+    persist(next, persistedAnalysisMode, decodePreference);
+    if (isDraftDirty({ draft: next.committed, committed: targetState.committed })) {
+      setTargetChangeCount((count) => count + 1);
+    }
+  }, [decodePreference, persist, persistedAnalysisMode, targetState]);
 
   const setPersistedAnalysisMode = useCallback((next: AnalysisMode) => {
     setAnalysisModeOverride(next);
@@ -108,11 +126,12 @@ export function useAnalysisSettings() {
 
   const handleSelectPreset = useCallback((presetId: string) => {
     const next = selectPreset(targetState, presetId);
-    setTargetOverride(next);
     if (next.committed !== targetState.committed) {
-      persist(next, persistedAnalysisMode, decodePreference);
+      commitTarget(next);
+    } else {
+      setTargetOverride(next);
     }
-  }, [decodePreference, persist, persistedAnalysisMode, targetState]);
+  }, [commitTarget, targetState]);
 
   // Draft-only edits never persist, so they derive the next state from the
   // latest one rather than from the render that created the handler.
@@ -134,11 +153,10 @@ export function useAnalysisSettings() {
 
   const handleApplyDraft = useCallback(() => {
     const next = applyDraft(targetState);
-    setTargetOverride(next);
     if (next !== targetState) {
-      persist(next, persistedAnalysisMode, decodePreference);
+      commitTarget(next);
     }
-  }, [decodePreference, persist, persistedAnalysisMode, targetState]);
+  }, [commitTarget, targetState]);
 
   const handleCancelDraft = useCallback(() => {
     setTargetOverride((current) => cancelDraft(current ?? storedTargetState));
@@ -146,11 +164,10 @@ export function useAnalysisSettings() {
 
   const handleResetToPublished = useCallback(() => {
     const next = resetToPublished(targetState);
-    setTargetOverride(next);
     if (next !== targetState) {
-      persist(next, persistedAnalysisMode, decodePreference);
+      commitTarget(next);
     }
-  }, [decodePreference, persist, persistedAnalysisMode, targetState]);
+  }, [commitTarget, targetState]);
 
   const retrySettingsPersistence = useCallback(() => {
     persist(targetState, persistedAnalysisMode, decodePreference);
@@ -170,7 +187,6 @@ export function useAnalysisSettings() {
     decodePreference,
     draftIsDirty: isDraftDirty(targetState),
     draftIsModified: isDraftModified(targetState.draft),
-    draftPreviewTarget: draftResolution.target,
     draftResolution,
     draftStatus: draftStatusMessage(targetState),
     handleApplyDraft,
@@ -187,6 +203,41 @@ export function useAnalysisSettings() {
     setDecodePreference,
     setPersistedAnalysisMode,
     settingsPersistenceIssue,
+    targetChangeCount,
     targetState,
   };
+}
+
+/**
+ * A new target re-judges every result, usually behind the open preset drawer,
+ * so say so. Arrowing through the presets applies each one it passes; waiting
+ * until the choice settles announces only the one the user stopped on.
+ */
+export function useTargetChangeNotice({
+  activeTarget,
+  resultCount,
+  targetChangeCount,
+  pushUiNotice,
+}: {
+  activeTarget: TargetPreset;
+  resultCount: number;
+  targetChangeCount: number;
+  pushUiNotice: (message: string) => void;
+}) {
+  const [notice, setNotice] = useState<{ text: string } | null>(null);
+  const announce = useEffectEvent(() => {
+    const text = describeTargetChange(activeTarget, resultCount);
+    setNotice({ text });
+    pushUiNotice(text);
+  });
+
+  useEffect(() => {
+    if (!targetChangeCount) {
+      return;
+    }
+    const timer = window.setTimeout(() => announce(), TARGET_SETTLE_MS);
+    return () => window.clearTimeout(timer);
+  }, [targetChangeCount]);
+
+  return notice;
 }

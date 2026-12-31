@@ -32,7 +32,6 @@ interface PresetRowProps {
   provenanceTone: string;
   sourceLabel?: string;
   stats?: string;
-  blurb?: string;
   playback?: boolean;
 }
 
@@ -46,7 +45,6 @@ function PresetRow({
   provenanceTone,
   sourceLabel,
   stats,
-  blurb,
   playback,
 }: PresetRowProps) {
   return (
@@ -89,16 +87,6 @@ function PresetRow({
             )}
           >
             {sourceLabel}
-          </span>
-        ) : null}
-        {blurb ? (
-          <span
-            className={cn(
-              "mt-0.5 block text-xs leading-5",
-              selected ? "text-[var(--ink)]" : "text-[var(--muted)]",
-            )}
-          >
-            {blurb}
           </span>
         ) : null}
         {stats ? (
@@ -194,7 +182,6 @@ export function PresetListPane({ selectedPresetId, onSelect, className }: Preset
             onPointerActivate={markPointer}
             provenance={provenanceLabel("custom")}
             provenanceTone={provenanceToneClass("custom")}
-            blurb="Set your own loudness target and true peak limit."
           />
         </div>
       </fieldset>

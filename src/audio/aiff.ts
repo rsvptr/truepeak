@@ -278,7 +278,7 @@ export function parseAiffBuffer(
     channelLayout: deriveChannelLayout(channelCount, null),
     decoderMode: "native-parser",
     decoderLabel: formType === "AIFC" ? "AIFC parser" : "AIFF parser",
-    decoderSummary: "Decoded directly from the original PCM-compatible container without transcoding.",
+    decoderSummary: "Read directly from the file, without converting it.",
     decodeNotes: [],
     warnings: [],
     channels: decoded.channels,

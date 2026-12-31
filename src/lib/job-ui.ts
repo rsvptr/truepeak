@@ -2,7 +2,7 @@ import {
   decodeFailureSummary,
   inferDecodeFailureCode,
 } from "@/audio/decode-budget";
-import { getComplianceSummary } from "@/audio/compliance";
+import { complianceScreenName, getComplianceSummary, isIncompleteResult } from "@/audio/compliance";
 import { isPausedAnalysisJob, isUnverifiedAnalysisJob } from "@/lib/session-selectors";
 import { complianceToneClass, statusToneClass } from "@/lib/status-tone";
 import type { AnalysisJob, AnalysisMode } from "@/types/audio";
@@ -33,14 +33,18 @@ export function describeJobBadges(
   analysisMode: AnalysisMode,
 ): JobBadgeDescriptor[] {
   const compliance = job.result ? getComplianceSummary(job.result) : null;
+  const incomplete = job.result != null && isIncompleteResult(job.result);
   const paused = isPausedAnalysisJob(job);
-  const badges: JobBadgeDescriptor[] = [
-    {
+  const badges: JobBadgeDescriptor[] = [];
+
+  // "Complete" beside "Incomplete" would read as a contradiction.
+  if (!incomplete || job.status !== "complete") {
+    badges.push({
       key: "status",
       label: paused ? "Paused" : job.status,
       className: paused ? "tone-warning" : statusToneClass(job.status),
-    },
-  ];
+    });
+  }
 
   if (isUnverifiedAnalysisJob(job)) {
     badges.push({ key: "imported", label: "Unverified import", className: "tone-warning" });
@@ -59,10 +63,14 @@ export function describeJobBadges(
       className: "tone-warning",
     });
   }
+  // Takes the verdict's place, in Measure only as well.
+  if (incomplete) {
+    badges.push({ key: "compliance", label: "Incomplete", className: "tone-warning" });
+  }
   if (compliance) {
     badges.push({
       key: "compliance",
-      label: compliance.label,
+      label: complianceScreenName(compliance.state),
       className: complianceToneClass(compliance.state),
     });
   }
@@ -160,8 +168,8 @@ export function getJobErrorDisplay(message?: string | null): JobErrorDisplay | n
 
   if (lower.includes("original file handle was not available")) {
     return {
-      summary: "The source file is no longer available for this queue item.",
-      detail: "Add the file again before retrying this analysis.",
+      summary: "TruePeak no longer has this file's audio. Add the file again to analyze it.",
+      detail: null,
     };
   }
 
@@ -202,20 +210,39 @@ export function buildRecoveryNotice({
 }) {
   const parts = [
     restoredCount > 0
-      ? `Restored ${restoredCount} view-only result${restoredCount === 1 ? "" : "s"} from your last session. Add the source ${restoredCount === 1 ? "file" : "files"} again to re-analyze.`
+      ? `Restored ${restoredCount} view-only result${restoredCount === 1 ? "" : "s"} from your last session. ${restoredCount === 1 ? "Add the source file again to re-analyze it. If it measures the same, it replaces the view-only result." : "Add the source files again to re-analyze them. Files that measure the same replace their view-only results."}`
       : null,
     invalidRecordCount > 0
-      ? `${invalidRecordCount} invalid saved recovery record${invalidRecordCount === 1 ? " was" : "s were"} unreadable and not restored.`
+      ? `${invalidRecordCount} saved result${invalidRecordCount === 1 ? " was" : "s were"} damaged and couldn't be restored.`
       : null,
     interruptedFileCount > 0
-      ? `${interruptedFileCount} file${interruptedFileCount === 1 ? " was" : "s were"} still queued or running and must be added again.`
+      ? `${interruptedFileCount} file${interruptedFileCount === 1 ? "" : "s"} hadn't finished. Add ${interruptedFileCount === 1 ? "it" : "them"} again to analyze ${interruptedFileCount === 1 ? "it" : "them"}.`
       : null,
     overflowRecordCount > 0
-      ? `${overflowRecordCount} additional stored result${overflowRecordCount === 1 ? " remains" : "s remain"} outside the current restore limit.`
+      ? `${overflowRecordCount} more saved result${overflowRecordCount === 1 ? " doesn't" : "s don't"} fit: a session holds up to 1,000 files.`
       : null,
   ].filter((part): part is string => part != null);
 
   return parts.length ? parts.join(" ") : null;
+}
+
+export function buildReplacedNotice(count: number) {
+  return count === 1
+    ? "1 restored result was replaced by the file you added."
+    : `${count} restored results were replaced by the files you added.`;
+}
+
+/**
+ * Clear and Remove leave results in browser storage that another open tab owns.
+ * Says so, because this tab's next reload shows those results again.
+ */
+export function buildKeptForPeersNotice(action: "clear" | "remove", keptCount: number) {
+  const one = keptCount === 1;
+  return [
+    ...(action === "clear" ? ["Cleared this session."] : []),
+    `${keptCount} saved result${one ? " was" : "s were"} kept because another TruePeak tab that still looks open owns ${one ? "it" : "them"}.`,
+    `${one ? "It" : "They"} may come back here after a reload. ${action === "clear" ? "Clear the session" : `Remove ${one ? "it" : "them"}`} in that tab too.`,
+  ].join(" ");
 }
 
 export function buildBatchIdleAnnouncement(
@@ -244,5 +271,14 @@ export function buildBatchIdleAnnouncement(
     else canceled += 1;
   }
 
-  return `All ${batchJobs.length} ${batchJobs.length === 1 ? "file" : "files"} finished. ${completed} completed, ${failed} failed, ${canceled} canceled.`;
+  const finished = batchJobs.length === 1 ? "1 file finished." : `All ${batchJobs.length} files finished.`;
+  if (completed === batchJobs.length) {
+    return finished;
+  }
+  const outcomes = [
+    completed ? `${completed} completed` : null,
+    failed ? `${failed} failed` : null,
+    canceled ? `${canceled} canceled` : null,
+  ].filter(Boolean);
+  return `${finished} ${outcomes.join(", ")}.`;
 }

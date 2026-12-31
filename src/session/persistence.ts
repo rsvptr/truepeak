@@ -1,4 +1,4 @@
-import { getComplianceSummary } from "@/audio/compliance";
+import { getComplianceSummary, isIncompleteResult } from "@/audio/compliance";
 import { resolveAnalysisProvenance } from "@/audio/session-file";
 import type { AnalysisJob, RecentSessionEntry } from "@/types/audio";
 
@@ -122,7 +122,8 @@ function isRecentSessionEntry(
     isBoundedString(entry.decoderLabel, MAX_LABEL_LENGTH) &&
     (entry.complianceLabel == null ||
       isBoundedString(entry.complianceLabel, MAX_LABEL_LENGTH, true)) &&
-    (!legacyUnknown || entry.complianceLabel === null)
+    (!legacyUnknown || entry.complianceLabel === null) &&
+    (entry.incomplete === undefined || entry.incomplete === true)
   );
 }
 
@@ -219,6 +220,9 @@ function completedJobsToEntries(jobs: AnalysisJob[]) {
         channelLayoutName: result.metadata.channelLayout.name,
         decoderLabel: result.metadata.decoderLabel,
         complianceLabel: hasCurrentContract ? compliance?.label ?? null : null,
+        // Not a verdict label: a release without this field drops an entry in
+        // Measure only that has one, and ignores a field it does not know.
+        ...(isIncompleteResult(result) ? { incomplete: true as const } : {}),
       } satisfies RecentSessionEntry;
     });
 }

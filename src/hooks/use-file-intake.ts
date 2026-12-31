@@ -1,23 +1,30 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { MAX_DROPPED_FILES, collectDroppedFiles } from "@/lib/dropped-files";
+import { collectDroppedFiles, describeDropSkips } from "@/lib/dropped-files";
 import { isModalStackOpen } from "@/hooks/use-modal-focus";
 
-const numberFormatter = new Intl.NumberFormat("en-GB");
+// "/" is a single-character shortcut, so it only acts while the queue is what
+// the user is looking at: some of the list is on screen, and focus is not in
+// the file details below it.
+function isQueueShowing(search: HTMLElement, target: HTMLElement | null) {
+  if (target?.closest("#selected-file-details")) {
+    return false;
+  }
+  const queue = search.closest("[data-queue-list]")?.getBoundingClientRect();
+  return queue != null && queue.bottom > 0 && queue.top < window.innerHeight;
+}
 
 export interface UseFileIntakeOptions {
-  enqueueFiles: (files: FileList | File[]) => number;
+  enqueueFiles: (files: FileList | File[], dropNotice?: string | null) => number;
   importSession: (file: File) => Promise<number>;
   onFilesAdded: () => void;
-  pushUiNotice: (message: string) => void;
 }
 
 export function useFileIntake({
   enqueueFiles,
   importSession,
   onFilesAdded,
-  pushUiNotice,
 }: UseFileIntakeOptions) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const sessionInputRef = useRef<HTMLInputElement | null>(null);
@@ -61,20 +68,14 @@ export function useFileIntake({
   }, [importSession, onFilesAdded]);
 
   const handleDropTransfer = useCallback((dataTransfer: DataTransfer) => {
-    void collectDroppedFiles(dataTransfer).then(({ files, truncated }) => {
-      if (truncated) {
-        pushUiNotice(`That drop was larger than ${numberFormatter.format(MAX_DROPPED_FILES)} files, so only the first ${numberFormatter.format(MAX_DROPPED_FILES)} were considered.`);
-      }
-
-      if (!files.length) {
-        return;
-      }
-      const added = enqueueFiles(files);
+    void collectDroppedFiles(dataTransfer).then(({ files, skipReasons }) => {
+      // Passed along even with no files, so the notice still shows.
+      const added = enqueueFiles(files, describeDropSkips(skipReasons));
       if (added > 0) {
         onFilesAdded();
       }
     });
-  }, [enqueueFiles, onFilesAdded, pushUiNotice]);
+  }, [enqueueFiles, onFilesAdded]);
   const dropTransferRef = useRef(handleDropTransfer);
 
   useEffect(() => {
@@ -145,7 +146,7 @@ export function useFileIntake({
 
       if (event.key === "/" && !inEditable && !event.ctrlKey && !event.metaKey && !event.altKey) {
         const search = document.getElementById("queue-search");
-        if (search instanceof HTMLInputElement) {
+        if (search instanceof HTMLInputElement && isQueueShowing(search, target)) {
           event.preventDefault();
           search.focus();
           search.select();

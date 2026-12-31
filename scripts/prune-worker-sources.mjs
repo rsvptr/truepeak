@@ -43,7 +43,8 @@ function relative(file) {
 }
 
 // Matches the two shapes Turbopack emits: "<name>.worker.<hash>.ts" for the
-// app's own workers, and "worker.<hash>.js" for @ffmpeg/ffmpeg's nested worker.
+// app's own workers, and "worker.<hash>.js" for @ffmpeg/ffmpeg's nested worker
+// (16.5.3 no longer emits the second one).
 const isRawWorkerSource = (name) => /^.+\.worker\..+\.ts$/.test(name) || /^worker\..+\.js$/.test(name);
 
 let removed = 0;
@@ -66,13 +67,13 @@ for (const staticRoot of staticRoots) {
 }
 
 // Sanity check: the pruning above only touches the media folders, so the
-// bundled worker chunks and their per-worker Turbopack runtime copies must be
+// bundled worker chunks and their per-worker Turbopack entry chunks must be
 // untouched. Chunk names are content-hashed and change every build, so there
 // is no fixed filename to check for; match on the "turbopack-" prefix instead,
 // which covers the single "turbopack-worker-*" bootstrap loader plus each
-// worker's own ~10.5 KB runtime copy (one per new Worker() call site, so at
-// least 3 for this app's decoder/analyzer/session-import workers, on top of
-// the app's own runtime chunk). Count across both layouts.
+// worker's own small entry chunk (one per worker, so at least 3 for this app's
+// decoder/analyzer/session-import workers, on top of the runtime chunk that
+// Next 16.5 shares between the page and the workers). Count across both layouts.
 const workerChunks = [];
 for (const staticRoot of staticRoots) {
   const chunksDir = path.join(staticRoot, "chunks");

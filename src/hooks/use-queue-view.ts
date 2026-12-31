@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef } from "react";
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
   countQueueJobs,
   deriveBatchProgress,
@@ -16,7 +16,6 @@ export interface UseQueueViewOptions {
   activeWorkspaceTab: WorkspaceTab;
   analysisMode: AnalysisMode;
   completedJobs: AnalysisJob[];
-  deferredSearchQuery: string;
   jobs: AnalysisJob[];
   parallelLimit: number;
   queueFilter: QueueFilter;
@@ -25,12 +24,56 @@ export interface UseQueueViewOptions {
   selectedJobId: string | null;
 }
 
+const RESULT_ANNOUNCEMENT_DELAY_MS = 600;
+
+/**
+ * Defers a new filter, sort or search, so its control answers before the list
+ * renders. Files that arrive or change are not deferred, and they also end a
+ * wait that is still going on: a deferred render restarts on every update, so
+ * during a batch it might not finish until the last file has.
+ */
+export function useDeferredView<T>(value: T, jobs: AnalysisJob[]) {
+  const current = useMemo(() => ({ jobs, value }), [jobs, value]);
+  const lagging = useDeferredValue(current);
+  return lagging.jobs === jobs ? lagging.value : value;
+}
+
+/**
+ * How many files the search and filter left, once typing settles. Only a new
+ * search or filter speaks: files that come, go or finish on their own do not.
+ */
+function useQueueResultAnnouncer(view: string, visibleCount: number, totalCount: number) {
+  const [announcement, setAnnouncement] = useState("");
+  const announcedViewRef = useRef(view);
+  const countsRef = useRef({ visibleCount, totalCount });
+  useEffect(() => {
+    countsRef.current = { visibleCount, totalCount };
+  }, [totalCount, visibleCount]);
+
+  useEffect(() => {
+    if (announcedViewRef.current === view) {
+      return;
+    }
+    // Cleared first, so the same count twice in a row is still read out twice.
+    setAnnouncement("");
+    const timer = window.setTimeout(() => {
+      announcedViewRef.current = view;
+      const { visibleCount: visible, totalCount: total } = countsRef.current;
+      setAnnouncement(
+        visible ? `${visible} of ${total} ${total === 1 ? "file" : "files"} shown.` : "No files match.",
+      );
+    }, RESULT_ANNOUNCEMENT_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [view]);
+
+  return announcement;
+}
+
 export function useQueueView({
   activeTarget,
   activeWorkspaceTab,
   analysisMode,
   completedJobs,
-  deferredSearchQuery,
   jobs,
   parallelLimit,
   queueFilter,
@@ -38,6 +81,7 @@ export function useQueueView({
   queueSort,
   selectedJobId,
 }: UseQueueViewOptions) {
+  const deferredSearchQuery = useDeferredView(queueSearchDraft.trim().toLowerCase(), jobs);
   const filteredJobs = useMemo(
     () => jobs.filter((job) => queueJobMatchesView(job, queueFilter, deferredSearchQuery)),
     [deferredSearchQuery, jobs, queueFilter],
@@ -83,6 +127,11 @@ export function useQueueView({
     () => ({ all: allCount, active: activeCount, complete: completeCount, issues: issuesCount }),
     [activeCount, allCount, completeCount, issuesCount],
   );
+  const attentionCount = sessionStats.attentionJobs.length;
+  const queueFilterCounts = useMemo<Record<QueueFilter, number>>(
+    () => ({ ...queueCounts, attention: attentionCount }),
+    [attentionCount, queueCounts],
+  );
   const batchProgress = useMemo(
     () => deriveBatchProgress(jobs, parallelLimit),
     [jobs, parallelLimit],
@@ -90,18 +139,21 @@ export function useQueueView({
   const queueViewIsFiltered =
     queueSearchDraft.trim().length > 0 || queueFilter !== "all" || queueSort !== "recent";
   const visibleQueueCount = sortedQueueJobs.length;
+  const queueResultAnnouncement = useQueueResultAnnouncer(
+    `${queueFilter}\n${deferredSearchQuery}`,
+    visibleQueueCount,
+    jobs.length,
+  );
 
   return {
     batchProgress,
     complianceCounts: sessionStats.complianceCounts,
     currentModeLabel: analysisMode === "targeted" ? activeTarget.label : "Measure only",
     finishedCount: queueCounts.complete + queueCounts.issues,
-    hottestTruePeak: sessionStats.hottestPeakJob?.result?.metrics.truePeakDbtp ?? null,
     queueAverage: sessionStats.averageIntegrated,
     queueCounts,
-    queueShownLabel: queueViewIsFiltered
-      ? `${visibleQueueCount} of ${jobs.length} shown`
-      : `${visibleQueueCount} shown`,
+    queueFilterCounts,
+    queueResultAnnouncement,
     queueViewIsFiltered,
     resolvedSelectedJobId,
     selectedJob,

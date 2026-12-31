@@ -1,6 +1,3 @@
-import { decodePeakResidentBytes } from "@/audio/decode-budget";
-import type { DecodeBudget } from "@/audio/decode-budget";
-
 /**
  * Releases one previously acquired semaphore slot. Idempotent: only the first
  * call frees a slot, so a caller can release from a finally without tracking
@@ -154,26 +151,4 @@ export function createCountingSemaphore(capacity: number): CountingSemaphore {
       pump();
     },
   };
-}
-
-/**
- * Browser-decode window capacity: how many browser decodeAudioData calls may
- * run at once so their combined transient allocation stays within the batch
- * aggregate cap. Each browser decode can transiently hold the browser decode
- * peak (the AudioBuffer plus its planar copy = 2x maxDecodedBytes), so the
- * window admits `floor(aggregate / browserPeak)` of them, never fewer than one
- * (a constrained device whose aggregate holds a single route still decodes one
- * file at a time). On the capable large tier this resolves to 2; constrained
- * devices get 1. Pure
- * so the capacity rule is testable outside the DOM.
- */
-export function browserDecodeWindowCapacity(
-  aggregatePeakBytes: number,
-  budget: DecodeBudget,
-): number {
-  const browserPeakBytes = decodePeakResidentBytes(
-    "browser",
-    budget.maxDecodedBytes,
-  );
-  return Math.max(1, Math.floor(aggregatePeakBytes / browserPeakBytes));
 }

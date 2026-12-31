@@ -41,8 +41,8 @@ export function DrawerPanel({
   });
   // useModalFocus is keyed on `open`, so the modal layer (stack entry, inert
   // background, scroll lock, focus restore) is released the moment `open`
-  // flips false; only the visuals linger, inert, for the exit animation.
-  const { mounted, exiting, onAnimationEnd } = useExitPresence(open);
+  // flips false; only the visuals linger, inert, for the exit transition.
+  const { mounted, exiting } = useExitPresence(open);
 
   if (!mounted) {
     return null;
@@ -77,7 +77,6 @@ export function DrawerPanel({
           aria-describedby={description ? descriptionId : undefined}
           tabIndex={-1}
           inert={exiting}
-          onAnimationEnd={onAnimationEnd}
           className={cn(
             exiting ? "tp-drawer-out" : "tp-drawer-in pointer-events-auto",
             "relative flex w-full flex-col border border-[var(--line)] bg-[var(--surface-1)] shadow-[var(--shadow-elevated)] overscroll-contain focus:outline-none",
@@ -86,6 +85,10 @@ export function DrawerPanel({
               : "max-h-[88dvh] rounded-t-[28px] border-b-0",
             "lg:h-full lg:max-h-none lg:rounded-none lg:rounded-l-[30px] lg:border-b lg:border-l",
             desktopClassName,
+            // On a short screen the fixed header would leave a sliver of
+            // content, so the whole panel scrolls (as the session toolbar
+            // stops sticking below the same height).
+            "[@media(max-height:30rem)]:overflow-y-auto",
           )}
         >
           <div className="flex items-start justify-between gap-4 border-b border-[var(--line)] pl-[max(1.25rem,env(safe-area-inset-left))] pr-[max(1.25rem,env(safe-area-inset-right))] pt-[max(1rem,env(safe-area-inset-top))] pb-4 sm:pl-[max(1.5rem,env(safe-area-inset-left))] sm:pr-[max(1.5rem,env(safe-area-inset-right))]">
@@ -94,12 +97,9 @@ export function DrawerPanel({
                 keep a filename-length title from ever hiding the control
                 behind it (UX-034). */}
             <div className="min-w-0 flex-1">
-              <div className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">
-                Studio panel
-              </div>
               <h2
                 id={titleId}
-                className="mt-2 line-clamp-2 wrap-anywhere text-xl font-semibold text-[var(--ink)] sm:text-2xl"
+                className="line-clamp-2 wrap-anywhere text-xl font-semibold text-[var(--ink)] sm:text-2xl"
               >
                 {title}
               </h2>
@@ -121,7 +121,7 @@ export function DrawerPanel({
               Close
             </Button>
           </div>
-          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] pt-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:pl-[max(1.5rem,env(safe-area-inset-left))] sm:pr-[max(1.5rem,env(safe-area-inset-right))] sm:pt-5 sm:pb-[max(1.25rem,env(safe-area-inset-bottom))]">
+          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain has-[.sticky]:scroll-pb-24 [@media(max-height:30rem)]:flex-none [@media(max-height:30rem)]:overflow-visible pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] pt-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:pl-[max(1.5rem,env(safe-area-inset-left))] sm:pr-[max(1.5rem,env(safe-area-inset-right))] sm:pt-5 sm:pb-[max(1.25rem,env(safe-area-inset-bottom))]">
             {children}
           </div>
         </div>

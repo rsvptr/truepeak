@@ -26,6 +26,7 @@ const {
   SESSION_VERSION,
   SessionExportError,
   buildSessionFile,
+  downsampleTimeline,
   getSessionFileName,
   normalizeSessionJob,
   parseSessionFile,
@@ -245,6 +246,17 @@ check(
   // inside one wall-clock second carries a "-2", "-3", ... discriminator.
   /^truepeak-session-\d{8}-\d{6}(-\d+)?\.truepeak\.json$/.test(getSessionFileName()),
 );
+
+for (const field of /** @type {const} */ (["momentaryLufs", "truePeakDbtp"])) {
+  // Finite as a JSON number, Infinity once stored as a 32-bit float.
+  const overflowing = clone(payload);
+  overflowing.jobs[0].result.metrics.timeline[field][5] = 1e39;
+  const overflowBack = parseSessionFile(JSON.stringify(overflowing));
+  check(
+    `a ${field} value too large for the stored precision rejects the file`,
+    overflowBack.jobs.length === 0 && !!overflowBack.error,
+  );
+}
 
 console.log("\n[B] H-02/Tc fields + legacy v1 compatibility");
 const invalidJob = clone(job);
@@ -528,6 +540,31 @@ try {
   downsampledImport = parseSessionFile(downsampledText);
 } catch (error) {
   downsampledImport = { jobs: [], error: error instanceof Error ? error.message : String(error) };
+}
+{
+  // One loud sample at every position in a stretch, thinned from 1,000 to 7 points.
+  const lost = [];
+  for (let spike = 0; spike < 1_000; spike += 1) {
+    const quiet = (/** @type {number} */ level) => new Float32Array(1_000).fill(level);
+    const timeline = {
+      stepDurationSeconds: 0.1,
+      timeSeconds: Float32Array.from({ length: 1_000 }, (_, index) => (index + 1) * 0.1),
+      momentaryLufs: quiet(-30),
+      shortTermLufs: quiet(NaN),
+      truePeakDbtp: quiet(-20),
+    };
+    timeline.truePeakDbtp[spike] = 0.5;
+    timeline.momentaryLufs[spike] = -9;
+    const thinned = downsampleTimeline(timeline, 7);
+    if (
+      thinned.truePeakDbtp.filter((value) => value === 0.5).length !== 1 ||
+      thinned.momentaryLufs.filter((value) => value === -9).length !== 1 ||
+      thinned.shortTermLufs.some((value) => value !== null)
+    ) {
+      lost.push(spike);
+    }
+  }
+  check("a thinned timeline keeps every short peak, once, and its gaps", lost.length === 0, `lost ${lost.length}`);
 }
 check("oversized source timeline is downsampled into an importable file", !downsampledImport.error, downsampledImport.error);
 check(

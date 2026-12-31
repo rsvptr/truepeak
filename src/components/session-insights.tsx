@@ -20,13 +20,16 @@ import {
   formatPresetLufs,
   formatPresetPeakDbtp,
   formatRelativeDb,
+  roundToMeasurementPrecision,
 } from "@/lib/format";
-import { cn } from "@/lib/utils";
+import { getShownGain, isTruePeakOverLimit } from "@/audio/compliance";
 import {
   type SessionStats,
 } from "@/lib/session-selectors";
 import { describeResultBadges } from "@/lib/job-ui";
 import type { AnalysisMode, TargetPreset } from "@/types/audio";
+import { MetricReading } from "@/components/metric-reading";
+import { SessionMetricTile } from "@/components/session-metric-tile";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -42,30 +45,27 @@ interface SessionInsightsPanelProps {
   onOpenJob: (jobId: string) => void;
 }
 
-function InsightMetric({
-  label,
-  value,
-  hint,
-  accent = false,
-}: {
-  label: string;
-  value: string;
-  hint: string;
-  accent?: boolean;
-}) {
-  return (
-    <div
-      className={accent
-        ? "min-w-0 rounded-[22px] border border-[color:var(--accent)]/25 bg-[color:var(--accent-soft)] p-4"
-        : "min-w-0 rounded-[22px] border border-[var(--line)] bg-[var(--surface-1)] p-4"}
-    >
-      <div className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">{label}</div>
-      <div className="mt-2 break-words text-[clamp(1.05rem,1.6vw,1.5rem)] font-semibold leading-tight tabular-nums text-[var(--ink)]">{value}</div>
-      {/* The accent-soft background drops muted text below 4.5:1 in light
-          theme, so the accent tile needs the stronger token here (UX-10). */}
-      <div className={cn("mt-1 break-words text-xs leading-5", accent ? "text-[var(--ink)]" : "text-[var(--muted)]")}>{hint}</div>
-    </div>
-  );
+const listFormatter = new Intl.ListFormat("en-GB", { type: "conjunction" });
+
+/** "mono and stereo" rather than speaker lists such as "C" and "L / R". */
+function describeLayouts(jobs: SessionStats["readyJobs"]) {
+  const names = jobs.map(({ result }) => {
+    const { labels } = result.metadata.channelLayout;
+    if (labels.length === 1) return "mono";
+    if (labels.length === 2) return "stereo";
+    if (labels.includes("LFE")) return `${labels.length - 1}.1`;
+    return `${labels.length}-channel`;
+  });
+  return listFormatter.format(new Set(names));
+}
+
+function sampleRateItem(sampleRates: number[]) {
+  const rates = listFormatter.format(sampleRates.map((rate) => `${rate / 1000} kHz`));
+  return {
+    title: "Sample rates differ",
+    body: `This session has ${rates} files. That's fine for measuring. If your delivery spec asks for one rate, convert the others first.`,
+    tone: "default" as const,
+  };
 }
 
 function RecommendationCard({
@@ -107,12 +107,14 @@ export const SessionInsightsPanel = memo(function SessionInsightsPanel({
     averageIntegrated,
     averageMove,
     averagePeak,
+    batchDirection,
     ceilingLimitedJobs,
     channelLayouts: layouts,
     complianceCounts,
     decoderMix,
     highestProjectedPeak,
     hottestPeakJob,
+    incompleteCount,
     invalidIntegratedCount,
     largestMoveJob,
     longestJob,
@@ -134,15 +136,31 @@ export const SessionInsightsPanel = memo(function SessionInsightsPanel({
     if (unverifiedCount) {
       items.push({
         title: "Imported results are unverified",
-        body: `${unverifiedCount} imported result${unverifiedCount === 1 ? " is" : "s are"} view-only evidence. Re-analyze the source audio before using these measurements for compliance or delivery decisions.`,
+        body: unverifiedCount === 1
+          ? "1 result came from a session file, so TruePeak can't confirm it. Add the audio file again before you rely on it for delivery."
+          : `${unverifiedCount} results came from a session file, so TruePeak can't confirm them. Add the audio files again before you rely on them for delivery.`,
+        tone: "warn",
+      });
+    }
+
+    if (incompleteCount) {
+      items.push({
+        title: "Some files look incomplete",
+        body: incompleteCount === 1
+          ? "1 file is shorter than it says it should be, so its readings cover only part of the program. Export or copy it again."
+          : `${incompleteCount} files are shorter than they say they should be, so their readings cover only part of the program. Export or copy them again.`,
         tone: "warn",
       });
     }
 
     if (invalidIntegratedCount) {
       items.push({
-        title: "Some files have no valid integrated measurement",
-        body: `${invalidIntegratedCount} file${invalidIntegratedCount === 1 ? " is" : "s are"} too short or below the loudness gate. Those files are excluded from averages, target guidance, compliance counts, and integrated-loudness comparisons.`,
+        title: "Some files have no loudness reading",
+        body: analysisMode === "targeted"
+          ? invalidIntegratedCount === 1
+            ? "1 file is silent, too short, or too quiet. It gets no verdict and is left out of the averages. Check how it was exported."
+            : `${invalidIntegratedCount} files are silent, too short, or too quiet. They get no verdict and are left out of the averages. Check how they were exported.`
+          : `${invalidIntegratedCount} file${invalidIntegratedCount === 1 ? " is" : "s are"} too short or below the loudness gate. Those files are excluded from averages, target guidance, compliance counts, and integrated-loudness comparisons.`,
         tone: "warn",
       });
     }
@@ -150,26 +168,16 @@ export const SessionInsightsPanel = memo(function SessionInsightsPanel({
     if (analysisMode === "targeted" && currentTarget) {
       if (ceilingLimitedJobs.length) {
         items.push({
-          title: "Ceiling-limited files need a second look",
-          body: `${ceilingLimitedJobs.length} file${ceilingLimitedJobs.length === 1 ? " is" : "s are"} having gain capped by the selected true peak ceiling. Consider a gentler target, or look at material with a high crest factor before batch normalization.`,
+          title: "Some files have a peak problem",
+          body: ceilingLimitedJobs.length === 1
+            ? "In 1 file, true peak is over the limit, or would go over it at exactly the target loudness. Open the file to see what to do."
+            : `In ${ceilingLimitedJobs.length} files, true peak is over the limit, or would go over it at exactly the target loudness. Open each file to see what to do.`,
           tone: "warn",
         });
       }
 
       if (sampleRates.length > 1) {
-        items.push({
-          title: "Mixed sample rates detected",
-          body: `This session spans ${sampleRates.map((rate) => `${rate / 1000} kHz`).join(", ")}. Analysis is fine, but decide whether your final delivery should also be sample-rate-normalized.`,
-          tone: "default",
-        });
-      }
-
-      if (decoderMix.length > 1) {
-        items.push({
-          title: "Decoder paths are mixed",
-          body: `The batch used multiple decode routes (${decoderMix.map(([label, count]) => `${label} x${count}`).join(" | ")}). Inspect the technical tab on outliers if metadata consistency matters.`,
-          tone: "default",
-        });
+        items.push(sampleRateItem(sampleRates));
       }
 
       const validTargetedCount =
@@ -182,22 +190,19 @@ export const SessionInsightsPanel = memo(function SessionInsightsPanel({
         complianceCounts["below-target"] +
         complianceCounts["ceiling-limited"];
       if (validTargetedCount > 0 && needsAdjustment > 0) {
-        const allBelow = complianceCounts["below-target"] === validTargetedCount;
-        const allAbove =
-          complianceCounts["above-target"] +
-            complianceCounts["ceiling-limited"] ===
-          validTargetedCount;
+        const allBelow = batchDirection === "below";
+        const allAbove = batchDirection === "above";
         items.push({
           title: allBelow
-            ? "The batch is consistently below target"
+            ? "Every file is below target"
             : allAbove
-              ? "The batch is consistently above target"
-              : "The batch has mixed target outcomes",
+              ? "Every file is above target"
+              : "Some files miss the target",
           body: allBelow
-            ? `Every valid result needs gain to reach ${currentTarget.label}. Review the suggested moves and projected peaks before applying a batch-wide adjustment.`
+            ? `Every valid result is quieter than the ${currentTarget.label} target. Check each file's suggested gain and projected peak before you turn it up.`
             : allAbove
-              ? `Every valid result is above ${currentTarget.label} or constrained by its ceiling. Review attenuation and ceiling-limited files before delivery.`
-              : `${needsAdjustment} of ${validTargetedCount} valid result${validTargetedCount === 1 ? "" : "s"} still need a gain or ceiling decision; use Compare to separate the groups.`,
+              ? `Every valid result is louder than the ${currentTarget.label} target. Turn each file down by its suggested gain before delivery.`
+              : `${needsAdjustment} of ${validTargetedCount} measured file${validTargetedCount === 1 ? "" : "s"} ${needsAdjustment === 1 ? "needs a gain change or has" : "need a gain change or have"} a true peak problem. Open Compare and choose Status board to see which.`,
           tone: "warn",
         });
       }
@@ -208,8 +213,8 @@ export const SessionInsightsPanel = memo(function SessionInsightsPanel({
         complianceCounts["on-target"] === validTargetedCount
       ) {
         items.push({
-          title: "Batch looks consistent",
-          body: `Completed files are clustering cleanly around the ${currentTarget.label} target, with no obvious decoder or delivery mismatch to resolve first.`,
+          title: "Every measured file is on target",
+          body: `Loudness is within tolerance of ${currentTarget.label}, and no true peak is over its limit.`,
           tone: "good",
         });
       }
@@ -217,10 +222,10 @@ export const SessionInsightsPanel = memo(function SessionInsightsPanel({
       return items;
     }
 
-    if ((hottestPeakJob?.result.metrics.truePeakDbtp ?? -999) > -1) {
+    if (hottestPeakJob && roundToMeasurementPrecision(hottestPeakJob.result.metrics.truePeakDbtp) > -1) {
       items.push({
-        title: "A file is peaking close to full scale",
-        body: `${hottestPeakJob?.fileName ?? "One file"} is sitting at ${formatPeakDbtp(hottestPeakJob?.result.metrics.truePeakDbtp)}. That is useful context even without a target, because it leaves less room for later gain staging.`,
+        title: "True peak is above -1 dBTP",
+        body: `The highest is ${formatPeakDbtp(hottestPeakJob.result.metrics.truePeakDbtp)}, in ${hottestPeakJob.fileName}. That leaves little or no room to add gain.`,
         tone: "warn",
       });
     }
@@ -228,23 +233,19 @@ export const SessionInsightsPanel = memo(function SessionInsightsPanel({
     if (layouts.length > 1) {
       items.push({
         title: "Channel layouts are mixed",
-        body: `This session spans ${layouts.join(" | ")}. Keep that in mind before comparing integrated loudness decisions too literally across stereo and surround sources.`,
+        body: `This session has ${describeLayouts(readyJobs)} files. Keep that in mind when you compare their integrated loudness.`,
         tone: "default",
       });
     }
 
     if (sampleRates.length > 1) {
-      items.push({
-        title: "Sample rates vary across the batch",
-        body: `You have ${sampleRates.map((rate) => `${rate / 1000} kHz`).join(" | ")} in the same review pass. That is fine for inspection, but it may matter if you later export to a single delivery spec.`,
-        tone: "default",
-      });
+      items.push(sampleRateItem(sampleRates));
     }
 
     if (!items.length) {
       items.push({
-        title: "Batch looks clean in Measure only",
-        body: "The batch is ready for a straight loudness review. Use Compare to inspect spread and outliers, then switch to Targeted only if you need normalization planning.",
+        title: "Nothing to flag",
+        body: "In the files measured so far, no true peak is above -1 dBTP, and the channel layout and sample rate are the same.",
         tone: "good",
       });
     }
@@ -254,11 +255,13 @@ export const SessionInsightsPanel = memo(function SessionInsightsPanel({
     analysisMode,
     ceilingLimitedJobs.length,
     complianceCounts,
+    batchDirection,
     currentTarget,
-    decoderMix,
     hottestPeakJob,
+    incompleteCount,
     invalidIntegratedCount,
-    layouts,
+    layouts.length,
+    readyJobs,
     sampleRates,
     unverifiedCount,
   ]);
@@ -271,14 +274,14 @@ export const SessionInsightsPanel = memo(function SessionInsightsPanel({
         <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-[22px] border border-[var(--line)] bg-[var(--surface-1)] text-[var(--muted)]">
           <Lightbulb className="h-7 w-7" aria-hidden="true" />
         </div>
-        <h2 className="mt-5 text-2xl font-semibold text-[var(--ink)]">Insights appear as files finish</h2>
+        <h2 className="mt-5 text-2xl font-semibold text-[var(--ink)]">No insights yet</h2>
         <p className="mt-3 text-sm leading-6 text-[var(--muted)]">
-          Once the first file finishes, this screen summarizes the batch as next-step notes and technical context.
+          When the first file finishes, this tab lists what to fix or check.
         </p>
         {onOpenQueue ? (
           <Button type="button" size="sm" variant="secondary" onClick={onOpenQueue} className="mt-5">
             <AudioLines className="h-4 w-4" aria-hidden="true" />
-            Open queue
+            Go to files
           </Button>
         ) : null}
       </Card>
@@ -287,28 +290,14 @@ export const SessionInsightsPanel = memo(function SessionInsightsPanel({
 
   return (
     <section className="space-y-6">
-      {unverifiedCount ? (
-        <div className="tone-warning rounded-[22px] border p-4 text-sm leading-6">
-          <div className="flex items-start gap-3">
-            <CircleAlert className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
-            <div>
-              <div className="font-semibold text-[var(--ink)]">
-                {unverifiedCount} unverified imported result{unverifiedCount === 1 ? "" : "s"}
-              </div>
-              <div className="mt-1">Insights may summarize these rows for review, but they are not trusted until the source audio is re-analyzed.</div>
-            </div>
-          </div>
-        </div>
-      ) : null}
       {/* Recommendations lead the view (UX-011): on mobile, the counter
           tiles below used to push "What stands out in this batch" past a
           full screen of scrolling before it was reachable. */}
       <Card className="p-5 sm:p-6">
-        <div className="flex items-center gap-3 text-[var(--muted)]">
-          <Sparkles className="h-5 w-5 text-[var(--accent)]" aria-hidden="true" />
-          <div className="text-[0.6875rem] uppercase tracking-[0.18em]">Recommendations</div>
+        <div className="flex items-center gap-3">
+          <Sparkles className="h-5 w-5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
+          <h2 className="text-2xl font-semibold text-[var(--ink)]">What stands out in this batch</h2>
         </div>
-        <h2 className="mt-3 text-2xl font-semibold text-[var(--ink)]">What stands out in this batch</h2>
         <div className="mt-5 space-y-3">
           {recommendations.map((recommendation) => (
             <RecommendationCard
@@ -323,66 +312,56 @@ export const SessionInsightsPanel = memo(function SessionInsightsPanel({
       <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-6">
         {analysisMode === "targeted" ? (
           <>
-            <InsightMetric label="Ready now" value={String(complianceCounts["on-target"])} hint="Already inside the current target window" accent />
-            <InsightMetric label="Needs gain" value={String(complianceCounts["below-target"])} hint="Below target but not ceiling-limited" />
-            <InsightMetric label="Attention" value={String(attentionJobs.length)} hint="Outside target or integrated unavailable" />
-            <InsightMetric label="Average move" value={averageMove == null ? "n/a" : formatRelativeDb(averageMove)} hint="Average planned gain across completed files" />
-            <InsightMetric label="Projected hottest" value={highestProjectedPeak ? formatPeakDbtp(highestProjectedPeak.result.metrics.projectedTruePeakDbtp) : "n/a"} hint={highestProjectedPeak ? highestProjectedPeak.fileName : "Waiting for completed files"} />
-            <InsightMetric label="Saved history" value={historyEnabled ? "On" : "Off"} hint={historyEnabled ? `${recentSessionCount} saved ${recentSessionCount === 1 ? "summary" : "summaries"} available` : "Saved history is off; recovery storage is separate"} />
+            <SessionMetricTile label="On target" value={String(complianceCounts["on-target"])} hint="Already inside the current target window" accent />
+            <SessionMetricTile label="Needs gain" value={String(complianceCounts["below-target"])} hint="Below target, with no peak problem" />
+            <SessionMetricTile label="Needs attention" value={String(attentionJobs.length)} hint="Outside target, incomplete, or integrated unavailable" />
+            <SessionMetricTile label="Average suggested gain" value={averageMove == null ? "n/a" : formatRelativeDb(averageMove)} hint="Across files with a suggested gain" />
+            <SessionMetricTile label="Highest projected peak" value={highestProjectedPeak ? formatPeakDbtp(highestProjectedPeak.result.metrics.projectedTruePeakDbtp) : "n/a"} hint={highestProjectedPeak ? highestProjectedPeak.fileName : "Waiting for completed files"} overCeiling={highestProjectedPeak != null && isTruePeakOverLimit(highestProjectedPeak.result.metrics.projectedTruePeakDbtp, highestProjectedPeak.result.target)} />
+            <SessionMetricTile label="Saved history" value={historyEnabled ? "On" : "Off"} hint={historyEnabled ? `${recentSessionCount} saved ${recentSessionCount === 1 ? "summary" : "summaries"} available` : "Saved history is off; recovery storage is separate"} />
           </>
         ) : (
           <>
-            <InsightMetric label="Completed" value={String(readyJobs.length)} hint="Files with measured loudness data" accent />
-            <InsightMetric label="Average LUFS" value={formatLufs(averageIntegrated)} hint="Average across valid integrated readings" />
-            <InsightMetric label="Average peak" value={formatPeakDbtp(averagePeak)} hint="True peak average across completed files" />
+            <SessionMetricTile label="Completed" value={String(readyJobs.length)} hint="Files with measured loudness data" accent />
+            <SessionMetricTile label="Average LUFS" value={formatLufs(averageIntegrated)} hint="Average across valid integrated readings" />
+            <SessionMetricTile label="Average peak" value={formatPeakDbtp(averagePeak)} hint="True peak average across completed files" />
             {widestIsLongest && widestRangeJob ? (
-              <InsightMetric
+              <SessionMetricTile
                 label="Widest LRA and longest file"
                 value={formatLoudnessRange(widestRangeJob.result.metrics)}
                 hint={`${widestRangeJob.fileName} • ${formatDuration(widestRangeJob.result.metadata.durationSeconds)}`}
               />
             ) : (
               <>
-                <InsightMetric label="Widest LRA" value={widestRangeJob ? formatLoudnessRange(widestRangeJob.result.metrics) : "n/a"} hint={widestRangeJob ? widestRangeJob.fileName : "Waiting for completed files"} />
-                <InsightMetric label="Longest file" value={longestJob ? formatDuration(longestJob.result.metadata.durationSeconds) : "n/a"} hint={longestJob ? longestJob.fileName : "Waiting for completed files"} />
+                <SessionMetricTile label="Widest LRA" value={widestRangeJob ? formatLoudnessRange(widestRangeJob.result.metrics) : "n/a"} hint={widestRangeJob ? widestRangeJob.fileName : "Waiting for completed files"} />
+                <SessionMetricTile label="Longest file" value={longestJob ? formatDuration(longestJob.result.metadata.durationSeconds) : "n/a"} hint={longestJob ? longestJob.fileName : "Waiting for completed files"} />
               </>
             )}
-            <InsightMetric label="Saved history" value={historyEnabled ? "On" : "Off"} hint={historyEnabled ? `${recentSessionCount} saved ${recentSessionCount === 1 ? "summary" : "summaries"} available` : "Saved history is off; recovery storage is separate"} />
+            <SessionMetricTile label="Saved history" value={historyEnabled ? "On" : "Off"} hint={historyEnabled ? `${recentSessionCount} saved ${recentSessionCount === 1 ? "summary" : "summaries"} available` : "Saved history is off; recovery storage is separate"} />
           </>
         )}
       </div>
 
-      <div className="grid gap-6 xl:grid-cols-[minmax(0,1.1fr)_minmax(360px,0.9fr)]">
+      <div className="grid grid-cols-[minmax(0,1fr)] gap-6 xl:grid-cols-[minmax(0,1.1fr)_minmax(360px,0.9fr)]">
         <div className="space-y-6">
           <Card className="p-5 sm:p-6">
-            <div className="flex items-center gap-3 text-[var(--muted)]">
+            <div className="flex items-center gap-3">
               {analysisMode === "targeted" ? (
-                <ShieldCheck className="h-5 w-5 text-[var(--accent)]" aria-hidden="true" />
+                <ShieldCheck className="h-5 w-5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
               ) : (
-                <Waves className="h-5 w-5 text-[var(--accent)]" aria-hidden="true" />
+                <Waves className="h-5 w-5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
               )}
-              <div className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">
-                {analysisMode === "targeted" ? "Preset summary" : "Measure only"}
-              </div>
+              <h2 className="text-2xl font-semibold text-[var(--ink)]">
+                {analysisMode === "targeted" ? "Current preset" : "Readings as measured"}
+              </h2>
             </div>
-            <h2 className="mt-3 text-2xl font-semibold text-[var(--ink)]">
-              {analysisMode === "targeted" ? "Current preset" : "Readings as measured"}
-            </h2>
 
             {analysisMode === "targeted" && currentTarget ? (
               <>
                 <p className="mt-2 text-sm leading-6 text-[var(--muted)]">{currentTarget.description}</p>
                 <div className="mt-5 grid gap-3 sm:grid-cols-3">
-                  <InsightMetric label="Target" value={formatPresetLufs(currentTarget.loudnessTargetLufs)} hint={currentTarget.label} accent />
-                  <InsightMetric label="Ceiling" value={formatPresetPeakDbtp(currentTarget.truePeakCeilingDbtp)} hint={currentTarget.policy === "protect-true-peak" ? "Gain capped when needed" : "Reference ceiling only"} />
-                  <InsightMetric label="Tolerance" value={`±${currentTarget.toleranceLufs.toFixed(2)} LU`} hint={currentTarget.sourceLabel} />
-                </div>
-                <div className="mt-5 flex flex-wrap gap-2">
-                  {currentTarget.highlights.map((highlight) => (
-                    <Badge key={highlight} className="border-[var(--line)] bg-[var(--surface-1)] text-[var(--muted)]">
-                      {highlight}
-                    </Badge>
-                  ))}
+                  <SessionMetricTile label="Target" value={formatPresetLufs(currentTarget.loudnessTargetLufs)} hint={currentTarget.label} accent />
+                  <SessionMetricTile label="True peak limit" value={formatPresetPeakDbtp(currentTarget.truePeakCeilingDbtp)} hint={currentTarget.policy === "protect-true-peak" ? "Suggested gain stops here" : "Suggested gain isn't held to it"} />
+                  <SessionMetricTile label="Tolerance" value={`±${currentTarget.toleranceLufs.toFixed(2)} LU`} hint={currentTarget.sourceLabel} />
                 </div>
                 <div className="mt-4 rounded-[20px] border border-[var(--line)] bg-[var(--surface-1)] px-4 py-3 text-sm leading-6 text-[var(--muted)]">
                   {currentTarget.referenceNote}
@@ -403,25 +382,26 @@ export const SessionInsightsPanel = memo(function SessionInsightsPanel({
             ) : (
               <>
                 <p className="mt-2 text-sm leading-6 text-[var(--muted)]">
-                  Measure only keeps the numbers exactly as measured. Switch to Targeted only when you want gain planning, projected peak, and compliance labels.
+                  To get a suggested gain and a verdict for each file, switch to Targeted on Home.
                 </p>
                 <div className="mt-5 grid gap-3 sm:grid-cols-3">
-                  <InsightMetric label="Mode" value="Measure only" hint="No normalization target applied" accent />
-                  <InsightMetric label="Quietest" value={quietestJob ? formatIntegratedLufs(quietestJob.result.metrics) : "n/a"} hint={quietestJob ? quietestJob.fileName : "Waiting for a valid integrated measurement"} />
-                  <InsightMetric label="Hottest peak" value={hottestPeakJob ? formatPeakDbtp(hottestPeakJob.result.metrics.truePeakDbtp) : "n/a"} hint={hottestPeakJob ? hottestPeakJob.fileName : "Waiting for completed files"} />
+                  <SessionMetricTile label="Mode" value="Measure only" hint="No normalization target applied" accent />
+                  <SessionMetricTile label="Quietest" value={quietestJob ? formatIntegratedLufs(quietestJob.result.metrics) : "n/a"} hint={quietestJob ? quietestJob.fileName : "Waiting for a valid integrated measurement"} />
+                  <SessionMetricTile label="Hottest peak" value={hottestPeakJob ? formatPeakDbtp(hottestPeakJob.result.metrics.truePeakDbtp) : "n/a"} hint={hottestPeakJob ? hottestPeakJob.fileName : "Waiting for completed files"} />
                 </div>
               </>
             )}
           </Card>
         </div>
 
-        <div className="space-y-6">
+        {/* From xl the focus queue takes its own full-width row, or the half
+            beside it stays empty for its whole height. */}
+        <div className="grid grid-cols-[minmax(0,1fr)] gap-6 xl:contents">
           <Card className="p-5 sm:p-6">
-            <div className="flex items-center gap-3 text-[var(--muted)]">
-              <BarChart3 className="h-5 w-5 text-[var(--accent)]" aria-hidden="true" />
-              <div className="text-[0.6875rem] uppercase tracking-[0.18em]">Batch signature</div>
+            <div className="flex items-center gap-3">
+              <BarChart3 className="h-5 w-5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
+              <h2 className="text-2xl font-semibold text-[var(--ink)]">Session profile</h2>
             </div>
-            <h2 className="mt-3 text-2xl font-semibold text-[var(--ink)]">Session profile</h2>
             <div className="mt-5 space-y-3 text-sm leading-6 text-[var(--muted)]">
               <div className="rounded-[20px] border border-[var(--line)] bg-[var(--surface-1)] p-4">
                 <div className="font-semibold text-[var(--ink)]">Decoder mix</div>
@@ -436,7 +416,7 @@ export const SessionInsightsPanel = memo(function SessionInsightsPanel({
                 <div className="mt-1 break-words">{layouts.join(" | ")}</div>
               </div>
               <div className="rounded-[20px] border border-[var(--line)] bg-[var(--surface-1)] p-4">
-                <div className="font-semibold text-[var(--ink)]">Highlighted outlier</div>
+                <div className="font-semibold text-[var(--ink)]">{analysisMode === "targeted" ? "Largest suggested gain" : "Widest LRA"}</div>
                 <div className="mt-1 break-words text-[var(--ink)]">
                   {analysisMode === "targeted"
                     ? largestMoveJob
@@ -450,32 +430,36 @@ export const SessionInsightsPanel = memo(function SessionInsightsPanel({
             </div>
           </Card>
 
-          <Card className="p-5 sm:p-6">
-            <div className="flex items-center gap-3 text-[var(--muted)]">
-              <CircleAlert className="h-5 w-5 text-[var(--accent)]" aria-hidden="true" />
-              <div className="text-[0.6875rem] uppercase tracking-[0.18em]">Focus queue</div>
+          <Card className="p-5 sm:p-6 xl:col-span-full">
+            <div className="flex items-center gap-3">
+              <CircleAlert className="h-5 w-5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
+              <h2 className="text-2xl font-semibold text-[var(--ink)]">Start with these files</h2>
             </div>
-            <h2 className="mt-3 text-2xl font-semibold text-[var(--ink)]">Start with these files</h2>
             <div className="mt-5 space-y-3">
               {focusJobs.length ? (
                 focusJobs.map((job) => {
                   const badges = describeResultBadges(job, analysisMode, true);
                   return (
-                    <div key={job.id} className="min-w-0 overflow-hidden rounded-[22px] border border-[var(--line)] bg-[var(--surface-1)] p-4 [content-visibility:auto] [contain-intrinsic-size:auto_none_auto_190px]">
+                    <div key={job.replacedJobId ?? job.id} className="min-w-0 overflow-hidden rounded-[22px] border border-[var(--line)] bg-[var(--surface-1)] p-4 [content-visibility:auto] [contain-intrinsic-size:auto_none_auto_190px]">
                       <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
                         <div className="min-w-0">
-                          <div dir="auto" className="break-words text-sm font-semibold text-[var(--ink)]">{job.fileName}</div>
+                          <div dir="auto" className="break-words text-left text-sm font-semibold text-[var(--ink)]">{job.fileName}</div>
                           <div className="mt-2 flex flex-wrap gap-2">
                             {badges.map((badge) => (
                               <Badge key={badge.key} className={badge.className}>{badge.label}</Badge>
                             ))}
                             <Badge className="border-[var(--line)] bg-[var(--surface-0)] text-[var(--muted)]">{formatDuration(job.result.metadata.durationSeconds)}</Badge>
                           </div>
-                          <div className="mt-3 break-words text-sm leading-6 text-[var(--muted)]">
-                            Integrated {formatIntegratedLufs(job.result.metrics)} | True peak {formatPeakDbtp(job.result.metrics.truePeakDbtp)} | LRA {formatLoudnessRange(job.result.metrics)}
-                            {analysisMode === "targeted"
-                              ? ` | Gain ${formatRelativeDb(job.result.metrics.targetDeltaDb)}`
-                              : ""}
+                          <div className="mt-3 flex flex-wrap gap-x-5 text-sm leading-6 text-[var(--muted)]">
+                            <span>Integrated {formatIntegratedLufs(job.result.metrics)}</span>
+                            <span>
+                              True peak{" "}
+                              <span className="inline-block align-top">
+                                <MetricReading value={formatPeakDbtp(job.result.metrics.truePeakDbtp)} overCeiling={analysisMode === "targeted" && isTruePeakOverLimit(job.result.metrics.truePeakDbtp, job.result.target)} />
+                              </span>
+                            </span>
+                            <span>LRA {formatLoudnessRange(job.result.metrics)}</span>
+                            {analysisMode === "targeted" ? <span>Gain {formatRelativeDb(getShownGain(job.result).targetDeltaDb)}</span> : null}
                           </div>
                         </div>
                         <Button type="button" size="sm" variant="secondary" onClick={() => onOpenJob(job.id)} aria-label={`Inspect ${job.fileName}`} className="shrink-0">
@@ -487,7 +471,7 @@ export const SessionInsightsPanel = memo(function SessionInsightsPanel({
                 })
               ) : (
                 <div className="rounded-[22px] border border-dashed border-[var(--line)] bg-[var(--surface-1)] p-5 text-sm leading-6 text-[var(--muted)]">
-                  No obvious outliers need a first-pass inspection. The completed files are still available in Queue and Compare when you want to review them one by one.
+                  No file stands out. All finished files are in Files and Compare.
                 </div>
               )}
             </div>

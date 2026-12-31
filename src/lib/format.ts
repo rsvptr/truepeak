@@ -2,6 +2,8 @@ import type { IntegratedInvalidReason, LoudnessMetrics } from "@/types/audio";
 
 export const MEASUREMENT_PRECISION = 0.01;
 const PEAK_SILENCE_FLOOR_DB = -144;
+/** The analyzer's lowest loudness. It stands for this level or anything quieter. */
+export const LOUDNESS_FLOOR_LUFS = -70;
 const MEASUREMENT_DECIMAL_PLACES = Math.round(Math.log10(1 / MEASUREMENT_PRECISION));
 const INVALID_MEASUREMENT_LABEL = "No valid measurement";
 const timestampFormatter = new Intl.DateTimeFormat("en-GB", {
@@ -39,6 +41,13 @@ export function formatLufs(value: number | null | undefined, precision = MEASURE
   }
 
   return `${toFixedClean(value, precision)} LUFS`;
+}
+
+/** A measured loudness on screen: the floor is not a reading, so it is worded as a limit. */
+export function formatLoudnessReading(value: number | null | undefined) {
+  return value != null && value <= LOUDNESS_FLOOR_LUFS
+    ? `Below ${formatPresetLufs(LOUDNESS_FLOOR_LUFS)}`
+    : formatLufs(value);
 }
 
 export function describeIntegratedInvalidReason(
@@ -172,6 +181,17 @@ export function formatDuration(seconds: number | null | undefined) {
   return `${mins}:${String(secs).padStart(2, "0")}`;
 }
 
+/** {@link formatDuration} to the tenth of a second, the timeline's own step. */
+export function formatTimelineTime(seconds: number | null | undefined) {
+  if (seconds == null || !Number.isFinite(seconds)) {
+    return "n/a";
+  }
+
+  // Rounded before it is split, so 59.96 carries over to 1:00.0.
+  const tenths = Math.max(0, Math.round(seconds * 10));
+  return `${formatDuration(Math.floor(tenths / 10))}.${tenths % 10}`;
+}
+
 export function formatRelativeDb(
   value: number | null | undefined,
   precision = MEASUREMENT_DECIMAL_PLACES,
@@ -242,20 +262,4 @@ export function fileNameTimestamp(scope = "default", now = new Date()) {
 
   lastFileNameStamps.set(scope, { base, repeat: 0 });
   return base;
-}
-
-export function peakToDb(value: number) {
-  if (!Number.isFinite(value) || value <= 0) {
-    return PEAK_SILENCE_FLOOR_DB;
-  }
-
-  return 20 * Math.log10(value);
-}
-
-export function energyToLufs(value: number) {
-  if (!Number.isFinite(value) || value <= 0) {
-    return -70;
-  }
-
-  return Math.max(10 * Math.log10(value) - 0.691, -70);
 }

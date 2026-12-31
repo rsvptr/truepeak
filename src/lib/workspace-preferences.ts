@@ -45,6 +45,8 @@ export interface WorkspaceAnalysisSettings {
   customTargetLufs: string;
   customTruePeak: string;
   targetTolerance: string;
+  /** Optional: settings saved by an earlier version don't have it. */
+  customTolerance?: string;
   customPolicy: TargetPreset["policy"];
   decodePreference: DecodePreference;
 }
@@ -110,13 +112,18 @@ function normalizeAnalysisSettings(value: unknown): WorkspaceAnalysisSettings | 
   if (settings.customPolicy !== "protect-true-peak" && settings.customPolicy !== "loudness-first") {
     return null;
   }
-  if (
-    settings.decodePreference !== "auto" &&
-    settings.decodePreference !== "browser-first" &&
-    settings.decodePreference !== "compatibility-first"
-  ) {
+  // Older versions also offered "browser-first", which chose the same decoder as Auto.
+  const storedDecodePreference: unknown = settings.decodePreference;
+  const decodePreference = storedDecodePreference === "browser-first" ? "auto" : storedDecodePreference;
+  if (decodePreference !== "auto" && decodePreference !== "compatibility-first") {
     return null;
   }
+
+  // An unusable custom tolerance is dropped on its own; it must not cost the
+  // user the rest of the saved settings.
+  const customTolerance = boundedSetting(settings.customTolerance);
+  const customToleranceIsUsable =
+    customTolerance != null && (finiteSettingNumber(customTolerance) ?? 0) > 0;
 
   return {
     analysisMode: settings.analysisMode,
@@ -124,8 +131,9 @@ function normalizeAnalysisSettings(value: unknown): WorkspaceAnalysisSettings | 
     customTargetLufs,
     customTruePeak,
     targetTolerance,
+    ...(customToleranceIsUsable ? { customTolerance } : {}),
     customPolicy: settings.customPolicy,
-    decodePreference: settings.decodePreference,
+    decodePreference,
   };
 }
 

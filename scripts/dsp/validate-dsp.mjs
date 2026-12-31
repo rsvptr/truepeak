@@ -8,12 +8,14 @@ import { register } from "node:module";
 import test from "node:test";
 import { encodeWav } from "./lib/fixtures.mjs";
 import { makeAudioMetadata, makeTimeline } from "./lib/job-fixtures.mjs";
+import { calculatePeaksReference } from "./lib/true-peak-reference.mjs";
 
 register("./alias-loader.mjs", import.meta.url);
 
 const { parseWavBuffer } = await import("../../src/audio/wav.ts");
 const {
   analyzeDecodedAsset,
+  calculatePeaks,
   INVALID_INTEGRATED_TOO_SHORT_WARNING,
   INVALID_INTEGRATED_BELOW_GATE_WARNING,
   LRA_UNSTABLE_WARNING,
@@ -828,11 +830,11 @@ for (const [label, exp] of weightTable) {
   // a multiset: weights are applied per channel index, so a fallback listing
   // Ls/Rs where the mask puts Lb/Rb boosts the wrong two channels.
   //
-  // The WAVE convention is the one compared here, because that is the only
-  // container that can present the same file with and without a mask. AIFF and
-  // the browser route always pass "coreaudio" and never have a mask to disagree
-  // with, so their 7.1 order (sides at 4/5) is checked separately below.
-  const maskByCount = { 4: 0x33, 6: 0x3f, 8: 0x63f };
+  // The WAVE convention is the one compared here: a WAVE file can appear with
+  // and without a mask, and browser decoders return the same order. AIFF passes
+  // "coreaudio" and never has a mask to disagree with, so its 7.1 order (sides
+  // at 4/5) is checked separately below.
+  const maskByCount = { 4: 0x33, 6: 0x3f, 7: 0x70f, 8: 0x63f };
   for (const [count, mask] of Object.entries(maskByCount)) {
     const channels = Number(count);
     const masked = deriveChannelLayout(channels, mask);
@@ -847,8 +849,7 @@ for (const [label, exp] of weightTable) {
   }
 
   // The two conventions genuinely differ at 8 channels, and the default must
-  // stay CoreAudio/MPEG so AIFF and browser-decoded 7.1 keep the sides at
-  // indices 4 and 5. Pinning both directions stops a future "make them agree"
+  // stay CoreAudio/MPEG so AIFF 7.1 keeps the sides at indices 4 and 5. Pinning both directions stops a future "make them agree"
   // change from silently reweighting one of the two container families.
   const coreAudio8 = deriveChannelLayout(8, null);
   const wave8 = deriveChannelLayout(8, null, "wave");
@@ -1119,3 +1120,129 @@ for (let index = 0; index < 1500; index += 1) {
     firstMismatch,
   );
 }
+
+console.log("\n[14] The written-out true-peak loop is bit-identical to the plain loop");
+// Section 13 checks the gate on one length and rate. This one runs the loop the
+// app ships against the loop it replaced, over the shapes where the two could part:
+// windows that reach back before the file or into the bin before, partial bins,
+// levels from denormal to far above full scale, and non-finite samples.
+
+const loopRandom = seededRandom(0x51ce9ea);
+/** @param {number} limit */
+const loopInt = (limit) => Math.floor(loopRandom() * limit);
+/**
+ * @template T
+ * @param {T[]} options
+ * @returns {T}
+ */
+const loopPick = (options) => options[loopInt(options.length)];
+
+const LOOP_CASES = 1200;
+const LOOP_SAMPLE_RATES = [8000, 11025, 16000, 22050, 44100, 48000, 96000, 192000];
+/** @type {Record<string, () => (frame: number) => number>} */
+const LOOP_SIGNALS = {
+  silence: () => () => 0,
+  "full-scale noise": () => () => loopRandom() * 2 - 1,
+  "quiet noise": () => {
+    const gain = 10 ** (-loopRandom() * 6);
+    return () => (loopRandom() * 2 - 1) * gain;
+  },
+  "noise over 30 decades": () => () => (loopRandom() * 2 - 1) * 10 ** (-loopRandom() * 30),
+  "noise above full scale": () => {
+    const gain = 10 ** (loopRandom() * 38);
+    return () => (loopRandom() * 2 - 1) * gain;
+  },
+  denormals: () => () => (loopRandom() - 0.5) * 1e-42,
+  sine: () => {
+    const step = loopRandom() * Math.PI;
+    const phase = loopRandom() * 2 * Math.PI;
+    const gain = loopPick([1, loopRandom(), 1e-4]);
+    return (frame) => gain * Math.sin(step * frame + phase);
+  },
+  "full-scale square": () => {
+    const half = 1 + loopInt(40);
+    return (frame) => (Math.floor(frame / half) % 2 === 0 ? 1 : -1);
+  },
+  "sparse spikes": () => () => (loopRandom() < 0.002 ? loopRandom() * 2 - 1 : 0),
+  "level steps": () => {
+    const hold = 1 + loopInt(3000);
+    const levels = Array.from({ length: 16 }, () => 10 ** (-loopRandom() * 5));
+    return (frame) => (loopRandom() * 2 - 1) * levels[Math.floor(frame / hold) % 16];
+  },
+};
+
+/**
+ * Every reported bit, or the error text.
+ *
+ * @param {() => { samplePeakDbfs: number, truePeakDbtp: number, truePeakByStep: number[] }} run
+ */
+function peakBits(run) {
+  try {
+    const { samplePeakDbfs, truePeakDbtp, truePeakByStep } = run();
+    return Buffer.from(
+      Float64Array.of(samplePeakDbfs, truePeakDbtp, ...truePeakByStep).buffer,
+    ).toString("hex");
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
+test("a peak that ends a bin reaches the same windows of the next bin as in the plain loop", () => {
+  // Nothing else is in the next bin, so each window that still holds the one
+  // sample decides that bin's value, down to the last tap.
+  for (let distance = 0; distance <= 13; distance += 1) {
+    const samples = new Float32Array(2400);
+    samples[1600 - distance] = -0.9;
+    const asset = makeAsset([samples], { sampleRate: 8000 });
+    assert.equal(
+      peakBits(() => calculatePeaks(asset, 800)),
+      peakBits(() => calculatePeaksReference(asset, 800)),
+      `sample ${distance} frames before the bin edge`,
+    );
+  }
+});
+
+test(`true peak has the same bits as the plain loop over ${LOOP_CASES} random inputs`, () => {
+  let rejected = 0;
+  let partialBins = 0;
+  for (let index = 0; index < LOOP_CASES; index += 1) {
+    const sampleRate = loopPick(LOOP_SAMPLE_RATES);
+    const step = Math.round(sampleRate * 0.1);
+    const frames = loopPick([
+      () => 1 + loopInt(30),
+      () => 10 + loopInt(4),
+      () => step - 12 + loopInt(25),
+      () => step * (1 + loopInt(4)) - 12 + loopInt(25),
+      () => 1 + loopInt(Math.round(sampleRate * 0.4)),
+      () => 1 + loopInt(Math.round(sampleRate * 1.5)),
+    ])();
+    const kinds = Object.keys(LOOP_SIGNALS);
+    const usedKinds = new Set();
+    const channels = Array.from({ length: 1 + (index % 8) }, () => {
+      const kind = loopPick(kinds);
+      usedKinds.add(kind);
+      const signal = LOOP_SIGNALS[kind]();
+      return Float32Array.from({ length: frames }, (_, frame) => signal(frame));
+    });
+    if (index % 11 === 0) {
+      for (let count = 1 + loopInt(3); count > 0; count -= 1) {
+        loopPick(channels)[loopInt(frames)] = loopPick([NaN, Infinity, -Infinity]);
+      }
+    }
+
+    const asset = makeAsset(channels, { sampleRate });
+    const expected = peakBits(() => calculatePeaksReference(asset, step));
+    assert.equal(
+      peakBits(() => calculatePeaks(asset, step)),
+      expected,
+      `input ${index}: ${channels.length} channels, ${frames} frames at ${sampleRate} Hz, ${[...usedKinds].join(" + ")}`,
+    );
+    if (expected.startsWith("Decoded audio")) {
+      rejected += 1;
+    } else if (frames > step && frames % step !== 0) {
+      partialBins += 1;
+    }
+  }
+  assert.ok(rejected > 80, `only ${rejected} inputs reached the non-finite error`);
+  assert.ok(partialBins > 250, `only ${partialBins} inputs ended in a partial bin`);
+});

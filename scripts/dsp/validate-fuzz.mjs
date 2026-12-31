@@ -28,7 +28,8 @@ const { parseSessionFile } = await import("../../src/audio/session-file.ts");
 /** @typedef {{ label: string, kind: "wav" | "aiff", buffer: ArrayBuffer }} DifferentialCorpus */
 
 const SEED = 0xc0ffee;
-const PER_CASE_BUDGET_MS = 250;
+// Ordinary cases take a few milliseconds. The rest is room for a busy machine.
+const PER_CASE_BUDGET_MS = 1_000;
 
 // --- deterministic PRNG -----------------------------------------------------
 

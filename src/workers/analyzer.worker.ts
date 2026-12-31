@@ -15,7 +15,7 @@ ctx.onmessage = (event: MessageEvent<AnalyzerRequest>) => {
   }
 
   try {
-    postMessageSafe({ type: "progress", jobId: message.jobId, progress: 0, label: "Preparing analysis windows" });
+    postMessageSafe({ type: "progress", jobId: message.jobId, progress: 0, label: "Preparing to measure" });
     const asset = fromTransferAsset(message.asset);
     // Forward real measurement progress as a 0..1 fraction; the UI maps it
     // into the job's overall progress band.

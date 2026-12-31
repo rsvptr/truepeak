@@ -48,6 +48,19 @@ const nextConfig: NextConfig = {
   poweredByHeader: false,
   // Dev-only: without this, `next dev` opened on 127.0.0.1 never hydrates.
   allowedDevOrigins: ["127.0.0.1"],
+  // @ffmpeg/ffmpeg can also start its worker from a URL passed at runtime, which
+  // is how decoder.worker.ts points it at /vendor/ffmpeg. Turbopack cannot
+  // resolve that URL at build time and fails the build, although it emits the
+  // call unchanged. Only that one report is ignored: any other unresolved import
+  // in the file, including its bundled ./worker.js, still fails the build.
+  turbopack: {
+    ignoreIssue: [
+      {
+        path: "**/node_modules/@ffmpeg/ffmpeg/dist/esm/classes.js",
+        title: /^Module not found: Can't resolve \(<dynamic> \| 'undefined'\)$/,
+      },
+    ],
+  },
   images: {
     unoptimized: true,
   },

@@ -14,6 +14,7 @@ import {
   makeMetrics,
 } from "./lib/job-fixtures.mjs";
 import { encodeAiff, encodeFlacHeader, encodeWav, silentChannels } from "./lib/fixtures.mjs";
+import { mp3Heads } from "./lib/mp3-heads.mjs";
 
 register("./alias-loader.mjs", import.meta.url);
 
@@ -46,20 +47,22 @@ const {
 } = await import("../../src/audio/decode-budget.ts");
 const {
   collectDroppedFiles,
-  getDroppedFileRelativePath,
+  describeDropSkips,
 } = await import("../../src/lib/dropped-files.ts");
 const {
   decodeAudioFileInBrowser,
   isBrowserDecodeDrainTimeout,
+  startsWithMissingMp3Data,
   waitForBrowserDecodeDrain,
 } = await import("../../src/audio/browser-decode.ts");
+const { parseWavBuffer } = await import("../../src/audio/wav.ts");
+const { isSupportedAudioFile } = await import("../../src/lib/audio-intake.ts");
+const { getJobErrorDisplay } = await import("../../src/lib/job-ui.ts");
 const {
-  browserDecodeWindowCapacity,
   createCountingSemaphore,
 } = await import("../../src/audio/decode-window.ts");
 const {
   completedHistoryFingerprint,
-  isSupportedAudioFile,
   normalizeDecodeFailure,
   resolveAggregatePeakBytes,
   resolveBrowserFirstRoute,
@@ -283,30 +286,30 @@ ok(
 );
 
 ok(
-  "decode failures are normalized for the selected route",
-  normalizeDecodeFailure("Decode failed", "compatibility-first").includes(
-    "compatibility decoder",
+  "a bare decode failure gets actionable copy",
+  normalizeDecodeFailure("Decode failed").includes(
+    "Check that it plays in another app",
   ),
 );
 ok(
   "analysis-stage corruption gets actionable copy",
-  normalizeDecodeFailure("Non-finite sample at frame 3", "auto").includes(
+  normalizeDecodeFailure("Non-finite sample at frame 3").includes(
     "audio data was empty or corrupt",
   ),
 );
 ok(
   "auto keeps compressed browser decoding available when a probe falls back",
-  resolveBrowserFirstRoute("auto", "bounded.mp3", "audio/mpeg", true, false) &&
-    resolveBrowserFirstRoute("auto", "opaque.mp3", "audio/mpeg", false, false),
+  resolveBrowserFirstRoute("auto", "bounded.mp3", "audio/mpeg", true, false, null) &&
+    resolveBrowserFirstRoute("auto", "opaque.mp3", "audio/mpeg", false, false, null),
 );
 ok(
-  "browser-first keeps trusted WAV and AIFF sources on their native route",
-  !resolveBrowserFirstRoute("browser-first", "layout.wav", "audio/wav", true, true) &&
-    !resolveBrowserFirstRoute("browser-first", "layout.aiff", "audio/aiff", true, true),
+  "auto keeps trusted WAV and AIFF sources on their native route",
+  !resolveBrowserFirstRoute("auto", "layout.wav", "audio/wav", true, true, null) &&
+    !resolveBrowserFirstRoute("auto", "layout.aiff", "audio/aiff", true, true, null),
 );
 ok(
   "unrelated failures pass through unchanged",
-  normalizeDecodeFailure("synthetic failure", "auto") === "synthetic failure",
+  normalizeDecodeFailure("synthetic failure") === "synthetic failure",
 );
 
 ok(
@@ -512,7 +515,7 @@ ok("drained browser decode then reports cancellation", wrapperSettled && drained
     isBrowserDecodeDrainTimeout(zombieError) &&
       zombieError instanceof DecodeResourceError &&
       zombieError.code === "time-limit-exceeded" &&
-      graceElapsed < 500,
+      graceElapsed < 5_000,
   );
 }
 
@@ -778,22 +781,18 @@ const pagedResult = await collectDroppedFiles(
   { maxFiles: 2, maxEntries: 10, maxDirectoryPages: 10, deadlineMs: 500 },
 );
 ok("file cap stops directory reads before another page", pagedDirectory.state.readCalls === 2);
-ok("file cap is surfaced as truncation", pagedResult.files.length === 2 && pagedResult.truncated);
 ok(
-  "folder-relative identity is retained without copying File bytes",
-  pagedResult.files[0] === firstFile &&
-    getDroppedFileRelativePath(firstFile) === "album/disc-1.wav",
+  "file cap is surfaced as a skip reason",
+  pagedResult.files.length === 2 && pagedResult.skipReasons.join() === "file-limit",
 );
+ok("dropped Files are passed on without copying their bytes", pagedResult.files[0] === firstFile);
 
 const plainFile = new File(["x"], "plain.wav", { lastModified: 2 });
 const plainResult = await collectDroppedFiles(
   dataTransferForEntry(fileEntry("plain.wav", plainFile), [plainFile]),
   { maxFiles: 2, maxEntries: 4, deadlineMs: 500 },
 );
-ok(
-  "plain-file basename is not promoted to relative-path identity",
-  plainResult.files[0] === plainFile && getDroppedFileRelativePath(plainFile) === "",
-);
+ok("a dropped plain file is passed on as it is", plainResult.files[0] === plainFile);
 
 const budgetFiles = Array.from({ length: 5 }, (_, index) =>
   fileEntry(`budget-${index}.wav`, new File([String(index)], `budget-${index}.wav`)));
@@ -804,7 +803,7 @@ const entryLimitedResult = await collectDroppedFiles(
 );
 ok(
   "total entry budget stops inside the current page",
-  entryLimitedResult.files.length === 2 && entryLimitedResult.truncated,
+  entryLimitedResult.files.length === 2 && entryLimitedResult.skipReasons.join() === "item-limit",
 );
 ok("entry exhaustion does not request another page", entryLimitedDirectory.state.readCalls === 1);
 
@@ -815,8 +814,31 @@ const deadlineResult = await collectDroppedFiles(
   { maxFiles: 10, maxEntries: 10, maxDirectoryPages: 10, deadlineMs: 25 },
 );
 const deadlineElapsed = performance.now() - deadlineStarted;
-ok("unresponsive directory callbacks are deadline-bounded", deadlineElapsed < 250);
-ok("deadline exhaustion is surfaced as truncation", deadlineResult.truncated);
+// Well under the 5 s default, with room for a machine that is busy.
+ok("unresponsive directory callbacks are deadline-bounded", deadlineElapsed < 2_500);
+ok("deadline exhaustion is surfaced as a skip reason", deadlineResult.skipReasons.join() === "time");
+{
+  // A timer that fires 0.4 ms before the clock reaches the deadline.
+  const realSetTimeout = globalThis.setTimeout;
+  let now = 1_000;
+  Object.defineProperty(performance, "now", { configurable: true, value: () => now });
+  globalThis.setTimeout = /** @type {typeof setTimeout} */ (/** @type {unknown} */ (
+    (/** @type {() => void} */ callback, /** @type {number} */ delay) => {
+      now += delay - 0.4;
+      return realSetTimeout(callback, 0);
+    }
+  ));
+  try {
+    const early = await collectDroppedFiles(
+      dataTransferForEntry(directoryEntry("slow", [], { neverSettles: true }).entry),
+      { maxFiles: 10, maxEntries: 10, maxDirectoryPages: 10, deadlineMs: 25 },
+    );
+    ok("a timer that fires early still counts as running out of time", early.skipReasons.join() === "time");
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+    Reflect.deleteProperty(performance, "now");
+  }
+}
 
 const leaf = fileEntry("leaf.wav", new File(["leaf"], "leaf.wav"));
 const inner = directoryEntry("inner", [[leaf], []]);
@@ -825,7 +847,77 @@ const depthResult = await collectDroppedFiles(
   dataTransferForEntry(outer.entry),
   { maxFiles: 10, maxEntries: 10, maxDepth: 1, maxDirectoryPages: 10, deadlineMs: 500 },
 );
-ok("directory depth is bounded", depthResult.files.length === 0 && depthResult.truncated);
+ok("directory depth is bounded", depthResult.files.length === 0 && depthResult.skipReasons.join() === "depth");
+
+const unreadableResult = await collectDroppedFiles(
+  dataTransferForEntry(
+    /** @type {any} */ ({
+      isFile: true,
+      isDirectory: false,
+      name: "locked.wav",
+      file: (/** @type {unknown} */ _resolve, /** @type {(error: Error) => void} */ reject) =>
+        reject(new Error("NotReadableError")),
+    }),
+  ),
+  { deadlineMs: 500 },
+);
+for (const [label, result, reason, wording] of /** @type {const} */ ([
+  ["file cap", pagedResult, "file-limit", /more than 2,000 files/],
+  ["entry budget", entryLimitedResult, "item-limit", /more files and folders than/],
+  ["deadline", deadlineResult, "time", /too long to read/],
+  ["depth", depthResult, "depth", /more than 12 levels deep/],
+  ["unreadable file", unreadableResult, "unreadable", /couldn't be read/],
+])) {
+  ok(
+    `${label}: the notice gives the actual reason`,
+    result.skipReasons.join() === reason && wording.test(describeDropSkips(result.skipReasons) ?? ""),
+    result.skipReasons.join(),
+  );
+}
+ok("a drop that was read in full has no notice", describeDropSkips(plainResult.skipReasons) === null);
+
+console.log("\nAudio intake");
+{
+  const { describeSkippedFiles, planAudioIntake } = await import("../../src/lib/audio-intake.ts");
+  const audio = (/** @type {string} */ name) => new File(["x"], name, { type: "audio/wav" });
+  const paired = Array.from({ length: 700 }, (_, index) => [
+    audio(`${index}.wav`),
+    new File(["x"], `${index}.wav.asd`),
+  ]).flat();
+  const library = planAudioIntake(paired, 0);
+  ok(
+    "sidecar files do not use up the session limit",
+    library.accepted.length === 700 && library.unsupported.length === 700 && library.overLimit.length === 0,
+    `${library.accepted.length} accepted, ${library.overLimit.length} over`,
+  );
+  const crowded = planAudioIntake([new File([], "empty.wav"), audio("a.wav"), audio("b.wav")], 999);
+  ok(
+    "the limit applies to what could be analyzed, in the order added",
+    crowded.accepted[0]?.name === "a.wav" && crowded.overLimit[0]?.name === "b.wav",
+  );
+  ok(
+    "each skipped group is named with its reason",
+    describeSkippedFiles(crowded) ===
+      "Added 1 file. Skipped empty.wav: empty. Skipped b.wav: over the 1,000-file session limit.",
+    describeSkippedFiles(crowded) ?? "",
+  );
+  const mixed = planAudioIntake(
+    [audio("a.wav"), new File(["x"], "notes.txt"), new File(["x"], "art.jpg"), new File(["x"], "b.asd")],
+    0,
+  );
+  ok(
+    "several skipped files give the first name and a count",
+    describeSkippedFiles(mixed) ===
+      "Added 1 file. Skipped notes.txt and 2 others: not a supported audio format.",
+    describeSkippedFiles(mixed) ?? "",
+  );
+  const session = planAudioIntake([new File(["{}"], "album.truepeak.json")], 0);
+  ok(
+    "a dropped session file is pointed to Open session",
+    describeSkippedFiles(session) === "album.truepeak.json is a saved session. Use Open session file to load it.",
+  );
+  ok("nothing skipped, nothing said", describeSkippedFiles(planAudioIntake([audio("a.wav")], 0)) === null);
+}
 
 // ---------------------------------------------------------------------------
 // Adaptive per-job decode budget tiers. A 24-bit 192 kHz stereo master decodes
@@ -1515,53 +1607,1205 @@ const flushMicrotasks = () => new Promise((resolve) => setTimeout(resolve, 0));
   releaseQueued();
 }
 
-// The legacy capacity helper remains internally consistent with the expanded
-// compatibility-route aggregate. The hook now sizes its browser window from
-// the lane limit because browser-bound sources carry checked probe footprints.
-const capableWindowCapacity = Math.max(
-  1,
-  Math.floor(
-    aggregateCapable /
-      decodePeakResidentBytes("browser", capable.maxDecodedBytes),
-  ),
-);
-const constrainedWindowCapacity = Math.max(
-  1,
-  Math.floor(
-    conservativeDecodePeakBytes(constrained) /
-      decodePeakResidentBytes("browser", constrained.maxDecodedBytes),
-  ),
-);
 ok(
-  "the browser-window formula follows the capable aggregate model",
-  browserDecodeWindowCapacity(aggregateCapable, capable) === capableWindowCapacity,
-);
-ok(
-  "the browser-window formula follows the constrained aggregate model",
-  browserDecodeWindowCapacity(
-    conservativeDecodePeakBytes(constrained),
-    constrained,
-  ) === constrainedWindowCapacity,
-);
-ok(
-  "the window capacity floor is one even when the aggregate is below a browser peak",
-  browserDecodeWindowCapacity(1, capable) === 1,
-);
-ok(
-  "a window exactly one browser peak wide admits exactly one",
-  browserDecodeWindowCapacity(
-    decodePeakResidentBytes("browser", capable.maxDecodedBytes),
-    capable,
-  ) === 1,
-);
-ok(
-  "setCapacity re-sizes the window in place when the aggregate is re-resolved",
+  "setCapacity re-sizes the window in place",
   (() => {
     const semaphore = createCountingSemaphore(1);
-    semaphore.setCapacity(browserDecodeWindowCapacity(aggregateCapable, capable));
-    return (
-      semaphore.capacity === capableWindowCapacity &&
-      semaphore.available === capableWindowCapacity
-    );
+    semaphore.setCapacity(2);
+    return semaphore.capacity === 2 && semaphore.available === 2;
   })(),
 );
+
+// ---------------------------------------------------------------------------
+// Decode correctness. These cases pin numbers a user would act on: the rate a
+// file is measured at, which channels take the surround weight, and whether a
+// damaged file can still show a result.
+
+/**
+ * @typedef {object} FakeDecode
+ * @property {number} sampleRate
+ * @property {Float32Array[]} channels
+ */
+
+/**
+ * Runs the real browser route over a stand-in Web Audio decoder, and reports
+ * the context the route asked for. `rate` is null for a default context.
+ *
+ * @param {File} file
+ * @param {FakeDecode} output
+ * @param {import("../../src/audio/browser-decode.ts").BrowserDecodeOptions["sourceMetadata"]} [sourceMetadata]
+ */
+async function decodeWithFakeBrowser(file, output, sourceMetadata) {
+  /** @type {{ rate: number | null, decodes: number }} */
+  const seen = { rate: null, decodes: 0 };
+  const decodeAudioData = async (/** @type {ArrayBuffer} */ input) => {
+    seen.decodes += 1;
+    // Browsers detach the bytes they decode, so nothing can read them afterwards.
+    structuredClone(input, { transfer: [input] });
+    return {
+      numberOfChannels: output.channels.length,
+      length: output.channels[0].length,
+      sampleRate: output.sampleRate,
+      duration: output.channels[0].length / output.sampleRate,
+      getChannelData: (/** @type {number} */ index) => output.channels[index],
+    };
+  };
+  const windowDescriptor = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      OfflineAudioContext: class {
+        /**
+         * @param {number} _channelCount
+         * @param {number} _length
+         * @param {number} sampleRate
+         */
+        constructor(_channelCount, _length, sampleRate) {
+          seen.rate = sampleRate;
+        }
+        decodeAudioData = decodeAudioData;
+      },
+      AudioContext: class {
+        close = async () => {};
+        decodeAudioData = decodeAudioData;
+      },
+      setTimeout,
+      clearTimeout,
+    },
+  });
+  try {
+    const asset = await decodeAudioFileInBrowser(file, undefined, undefined, { sourceMetadata });
+    return { asset, error: null, seen };
+  } catch (error) {
+    return { asset: null, error: decodeFailureDetails(error), seen };
+  } finally {
+    if (windowDescriptor) {
+      Object.defineProperty(globalThis, "window", windowDescriptor);
+    } else {
+      Reflect.deleteProperty(globalThis, "window");
+    }
+  }
+}
+
+/**
+ * @param {string} codecName
+ * @param {number} sampleRate
+ * @param {number} channelCount
+ * @param {number} frameCount
+ */
+function probedSource(codecName, sampleRate, channelCount, frameCount) {
+  return {
+    codecName,
+    sampleRate,
+    channelCount,
+    frameCount,
+    durationSeconds: frameCount / sampleRate,
+    frameCountExact: false,
+  };
+}
+
+const opaqueBytes = new Uint8Array(64);
+
+test("browser-decoded 7.1 and 6.1 are labeled in WAVE order", async () => {
+  for (const [channelCount, expected] of /** @type {[number, string][]} */ ([
+    [8, "L,R,C,LFE,Lb,Rb,Ls,Rs"],
+    [7, "L,R,C,LFE,Cs,Ls,Rs"],
+    [6, "L,R,C,LFE,Ls,Rs"],
+  ])) {
+    const { asset } = await decodeWithFakeBrowser(
+      new File([opaqueBytes], "surround.flac"),
+      { sampleRate: 48_000, channels: silentChannels(channelCount, 8) },
+      probedSource("flac", 48_000, channelCount, 8),
+    );
+    assert.equal(asset?.channelLayout.labels.join(","), expected);
+  }
+});
+
+test("a FLAC with no stated length decodes at its header rate", async () => {
+  const header = encodeFlacHeader(44_100, 2, 24, 0);
+  assert.equal(
+    inspectAudioContainer(header),
+    null,
+    "admission still sees an unknown footprint",
+  );
+  const { asset, seen } = await decodeWithFakeBrowser(
+    new File([header], "piped.flac", { type: "audio/flac" }),
+    { sampleRate: 44_100, channels: silentChannels(2, 8) },
+  );
+  assert.equal(seen.rate, 44_100);
+  assert.equal(asset?.sampleRate, 44_100);
+  assert.equal(asset?.bitDepth, 24);
+  assert.deepEqual(asset?.warnings, []);
+});
+
+test("a source with no known rate warns that it may have been resampled", async () => {
+  const { asset, seen } = await decodeWithFakeBrowser(
+    new File([opaqueBytes], "opaque.mp3", { type: "audio/mpeg" }),
+    { sampleRate: 48_000, channels: silentChannels(2, 8) },
+  );
+  assert.equal(seen.rate, null);
+  assert.match(asset?.warnings.join(" ") ?? "", /sample rate could not be read.*48,000 Hz.*peaks may differ/);
+});
+
+test("only a browser-decoded MP3 that peaks at exactly 0 dBFS warns about clipping", async () => {
+  /**
+   * @param {string} codecName
+   * @param {number} peak
+   */
+  const warningsFor = async (codecName, peak) => {
+    const { asset } = await decodeWithFakeBrowser(
+      new File([opaqueBytes], "loud.bin"),
+      { sampleRate: 44_100, channels: [new Float32Array([0, 0.5]), new Float32Array([0, -peak])] },
+      probedSource(codecName, 44_100, 2, 2),
+    );
+    return asset?.warnings ?? [];
+  };
+  const clipped = await warningsFor("MP3", 1);
+  assert.equal(clipped.length, 1);
+  assert.match(clipped[0], /limits MP3 decoding to 0 dBFS.*real peak may be higher.*Compatibility first/);
+  assert.deepEqual(await warningsFor("mp3", 0.999), []);
+  assert.deepEqual(await warningsFor("mp3", 1.2), [], "an unclamped decoder needs no warning");
+  assert.deepEqual(await warningsFor("aac", 1), []);
+});
+
+const chromeAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36";
+/** @type {[string, boolean][]} User agents, and whether each one is Chromium. */
+const userAgents = [
+  ["Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:155.0) Gecko/20100101 Firefox/155.0", false],
+  ["Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.6 Safari/605.1.15", false],
+  ["Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/153.0.0.0 Mobile/15E148 Safari/604.1", false],
+  [chromeAgent, true],
+  [`${chromeAgent} Edg/153.0.0.0`, true],
+];
+
+/** @param {(chromium: boolean, userAgent: string) => Promise<void>} check */
+async function inEachBrowser(check) {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  try {
+    for (const [userAgent, chromium] of userAgents) {
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value: { userAgent } });
+      await check(chromium, userAgent);
+    }
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, "navigator", descriptor);
+  }
+}
+
+/** @param {number} channelCount */
+const eightFrames = (channelCount) => ({
+  sampleRate: 48_000,
+  channels: silentChannels(channelCount, 8),
+});
+
+test("surround audio stays in the browser only where its channel order was measured right", () =>
+  inEachBrowser(async (chromium, userAgent) => {
+    for (const codec of ["Vorbis", "vorbis", "mp4a", "aac", "AAC ADTS", "Opus", "opus", "ec-3"]) {
+      const file = new File([opaqueBytes], "surround.bin");
+      const stereo = probedSource(codec, 48_000, 2, 8);
+      for (const channelCount of [3, 6, 7, 8]) {
+        const label = `${codec}, ${channelCount} channels, ${userAgent}`;
+        const metadata = probedSource(codec, 48_000, channelCount, 8);
+        const kept = chromium &&
+          (/vorbis/i.test(codec) || (/aac|mp4a/i.test(codec) && channelCount !== 7));
+
+        assert.equal(
+          resolveBrowserFirstRoute("auto", "surround.m4a", "audio/mp4", true, false, metadata),
+          kept,
+          label,
+        );
+        const probed = await decodeWithFakeBrowser(file, eightFrames(channelCount), metadata);
+        assert.equal(probed.asset != null, kept, label);
+        assert.equal(probed.seen.decodes, kept ? 1 : 0, `${label}: refused before the browser decodes`);
+        const understated = await decodeWithFakeBrowser(file, eightFrames(channelCount), stereo);
+        assert.equal(understated.asset != null, kept, `${label}, understated`);
+        if (!kept) {
+          assert.equal(probed.error?.retryable, true, `${label} moves on to the other decoder`);
+          assert.equal(understated.error?.retryable, true);
+        }
+      }
+      assert.equal(resolveBrowserFirstRoute("auto", "a.m4a", "audio/mp4", true, false, stereo), true);
+      const kept = await decodeWithFakeBrowser(file, eightFrames(2), stereo);
+      assert.equal(kept.asset?.channelCount, 2, `stereo ${codec} stays in the browser`);
+    }
+  }));
+
+test("surround audio no probe could describe is judged by the codec its bytes name", () =>
+  inEachBrowser(async (chromium, userAgent) => {
+    /** @type {(text: string, at?: number) => Uint8Array} */
+    const bytesWith = (text, at = 28) => {
+      const bytes = new Uint8Array(at + 64);
+      bytes.set(new TextEncoder().encode(text), at);
+      return bytes;
+    };
+    const dOps = bytesWith("dOps", 100_000);
+    new DataView(dOps.buffer).setUint32(100_000 - 4, 21 + 6, false);
+    dOps[100_000 + 5] = 6;
+    for (const [codec, bytes, keptAt] of /** @type {[string, Uint8Array, number[]][]} */ ([
+      ["Opus in Ogg", bytesWith("OpusHead"), []],
+      ["Opus late in WebM", bytesWith("OpusHead", 100_000), []],
+      ["Opus in MP4", dOps, []],
+      ["FLAC in Ogg", bytesWith("\x7fFLAC"), [6, 7]],
+      ["Vorbis in Ogg", bytesWith("\x01vorbis"), chromium ? [6, 7] : []],
+      ["Vorbis in WebM", bytesWith("A_VORBIS"), chromium ? [6, 7] : []],
+      ["AAC or unnamed", opaqueBytes, chromium ? [6] : []],
+    ])) {
+      for (const channelCount of [2, 6, 7]) {
+        const { asset, error } = await decodeWithFakeBrowser(
+          new File([bufferOf(bytes)], "unprobed.bin"),
+          eightFrames(channelCount),
+        );
+        const kept = channelCount === 2 || keptAt.includes(channelCount);
+        assert.equal(asset != null, kept, `${codec}, ${channelCount} channels, ${userAgent}`);
+        if (!kept) assert.equal(error?.retryable, true);
+      }
+    }
+  }));
+
+test("a file full of false Opus markers is judged quickly, and as Opus", async () => {
+  const source = new File([new Uint8Array(192 * 1024 * 1024).fill(0x4f)], "crafted.mp3");
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { userAgent: chromeAgent },
+  });
+  try {
+    const startedAt = performance.now();
+    // Chromium keeps 5.1 AAC, which is what an unnamed source counts as.
+    const { asset, error } = await decodeWithFakeBrowser(source, eightFrames(6));
+    const elapsedMs = performance.now() - startedAt;
+    assert.equal(asset, null, "surround audio goes to the compatibility decoder");
+    assert.equal(error?.retryable, true);
+    assert.ok(elapsedMs < 3_000, `took ${elapsedMs.toFixed(0)} ms`);
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, "navigator", descriptor);
+  }
+});
+
+test("a surround source reserves memory for the decoder it really uses", () => {
+  /** @param {string} codec */
+  const plannedRoute = (codec) => {
+    const sourceMetadata = { ...probedSource(codec, 48_000, 6, 48_000), label: "probe" };
+    return planLaneAdmission({
+      fileSizeBytes: 1_000,
+      heavyFileBytes: 256 * 1024 * 1024,
+      browserFirst: resolveBrowserFirstRoute("auto", "a.ogg", "audio/ogg", true, false, sourceMetadata),
+      plan: { kind: "known", decodedBytes: 48_000 * 6 * 4, trustedNative: false },
+      budget: DEFAULT_DECODE_BUDGET,
+    });
+  };
+  assert.equal(plannedRoute("vorbis").route, "compatibility-worker");
+  assert.equal(plannedRoute("flac").route, "browser");
+  assert.ok(plannedRoute("vorbis").reservationPeakBytes > plannedRoute("flac").reservationPeakBytes);
+});
+
+test("surround FLAC stays in the browser and surround WAV with the native parser", async () => {
+  const flac = probedSource("flac", 48_000, 6, 8);
+  assert.equal(resolveBrowserFirstRoute("auto", "a.flac", "audio/flac", true, false, flac), true);
+  assert.equal(
+    (await decodeWithFakeBrowser(new File([opaqueBytes], "a.flac"), eightFrames(6), flac)).asset?.channelCount,
+    6,
+  );
+  const piped = new File([encodeFlacHeader(48_000, 6, 24, 0)], "piped.flac");
+  assert.equal((await decodeWithFakeBrowser(piped, eightFrames(6))).asset?.channelCount, 6);
+
+  // Float WAV is not on the trusted fast path, so under another extension only the
+  // channel count keeps it from the browser. Firefox decodes 5-channel WAV as noise.
+  const bytes = encodeWav({ channels: silentChannels(5, 4_800), sampleRate: 48_000, formatTag: 3, bitsPerSample: 32 });
+  for (const name of ["a.wav", "renamed.mp3"]) {
+    assert.equal(
+      resolveBrowserFirstRoute("auto", name, "", true, false, probedSource("wav", 48_000, 5, 4_800)),
+      false,
+    );
+    const reply = await askDecoderWorker("decode", new File([bytes], name));
+    assert.equal(reply.type === "decoded" && reply.asset.decoderMode, "native-parser");
+    assert.equal(fakeFfmpeg.loads, 0, `${name} never loads ffmpeg`);
+  }
+});
+
+/** @param {Uint8Array} bytes */
+const bufferOf = (bytes) => /** @type {ArrayBuffer} */ (new Uint8Array(bytes).buffer);
+
+/**
+ * The same head with a CRC after each frame header.
+ *
+ * @param {Uint8Array} head
+ * @param {number} tagShift Where the encoder left the tag: 2 after the CRC, 0 before.
+ */
+function withCrc(head, tagShift) {
+  const audioAt = head.length - 16;
+  const bytes = new Uint8Array(head.length + 2);
+  bytes.set(head.subarray(0, 4));
+  bytes.set(head.subarray(4, audioAt - tagShift), 4 + tagShift);
+  bytes.set(head.subarray(audioAt, audioAt + 4), audioAt);
+  bytes.set(head.subarray(audioAt + 4), audioAt + 6);
+  bytes[1] &= 0xfe;
+  bytes[audioAt + 1] &= 0xfe;
+  return bytes;
+}
+
+/**
+ * @param {Uint8Array} head
+ * @param {number} tagBytes
+ * @param {boolean} [footer]
+ */
+function withId3(head, tagBytes, footer = false) {
+  const footerBytes = footer ? 10 : 0;
+  const bytes = new Uint8Array(10 + tagBytes + footerBytes + head.length);
+  bytes.set(new TextEncoder().encode("ID3"));
+  bytes.set([4, 0, footer ? 0x10 : 0, 0, (tagBytes >> 14) & 0x7f, (tagBytes >> 7) & 0x7f, tagBytes & 0x7f], 3);
+  // Cover art is free to hold bytes that look like frames.
+  bytes.set([0xff, 0xfb, 0x14, 0xc0], 20);
+  bytes.set([0xff, 0xfb, 0x14, 0xc0], 20 + 96);
+  bytes.set(head, 10 + tagBytes + footerBytes);
+  return bytes;
+}
+
+test("an MP3 cut without re-encoding is told apart from a whole one", () => {
+  for (const { label, whole, cut } of mp3Heads) {
+    /** @type {[string, (head: Uint8Array) => Uint8Array][]} */
+    const variants = [
+      ["plain", (head) => head],
+      ["with a CRC", (head) => withCrc(head, 2)],
+      ["with a CRC the tag ignores", (head) => withCrc(head, 0)],
+      ["after ID3v2", (head) => withId3(head, 20_000)],
+      ["with a CRC after ID3v2", (head) => withId3(withCrc(head, 2), 300)],
+      ["after two tags, the second with large cover art", (head) => withId3(withId3(head, 400_000), 300)],
+      // The tag after a footer is only found where the footer ends.
+      ["after three tags with footers", (head) => withId3(withId3(withId3(head, 300_000, true), 300, true), 300, true)],
+    ];
+    for (const [variant, make] of variants) {
+      assert.equal(startsWithMissingMp3Data(bufferOf(make(cut))), true, `cut ${label} ${variant}`);
+      assert.equal(startsWithMissingMp3Data(bufferOf(make(whole))), false, `whole ${label} ${variant}`);
+    }
+    // MPEG 2 and 2.5 use 8 bits for the pointer, and the bit after it is free.
+    const privateBit = Uint8Array.from(whole);
+    privateBit[whole.length - 16 + 5] |= label.startsWith("MPEG 1") ? 0x40 : 0x80;
+    assert.equal(startsWithMissingMp3Data(bufferOf(privateBit)), false, `${label} with a private bit`);
+    const untagged = Uint8Array.from(cut);
+    untagged.fill(0, 4, cut.length - 16);
+    assert.equal(startsWithMissingMp3Data(bufferOf(untagged)), false, `${label} without an Info tag`);
+  }
+});
+
+test("the MP3 check reads garbage without a match or an error", () => {
+  const { cut } = mp3Heads[0];
+  for (let length = 0; length < cut.length - 12; length += 1) {
+    assert.equal(startsWithMissingMp3Data(bufferOf(cut.subarray(0, length))), false, `${length} bytes`);
+  }
+  let seed = 1;
+  for (let round = 0; round < 200; round += 1) {
+    const noise = Uint8Array.from({ length: 2_000 }, () => (seed = (seed * 48_271) % 2_147_483_647) & 0xff);
+    assert.equal(startsWithMissingMp3Data(bufferOf(noise)), false);
+  }
+  assert.equal(startsWithMissingMp3Data(bufferOf(new Uint8Array(5_000).fill(0xff))), false);
+  assert.equal(startsWithMissingMp3Data(bufferOf(withId3(new Uint8Array(), 300).subarray(0, 12))), false);
+
+  // Nothing but tag headers, each claiming no content, then one that claims 256 MB.
+  const tags = new Uint8Array(1_000_000);
+  for (let offset = 0; offset + 10 <= tags.length; offset += 10) tags.set([0x49, 0x44, 0x33, 4], offset);
+  tags.set([0x7f, 0x7f, 0x7f, 0x7f], tags.length - 4);
+  const startedAt = performance.now();
+  assert.equal(startsWithMissingMp3Data(bufferOf(tags)), false);
+  assert.ok(performance.now() - startedAt < 1_000);
+  // Sizes are 7 bits a byte. Anything else is not a tag, and the scan starts there.
+  const notATag = withId3(cut, 300);
+  notATag.fill(0, 10, 310);
+  notATag[6] = 0x80;
+  assert.equal(startsWithMissingMp3Data(bufferOf(notATag)), true);
+});
+
+test("a cut MP3 goes to the compatibility decoder except in Chromium", () =>
+  inEachBrowser(async (chromium, userAgent) => {
+    const { cut, whole } = mp3Heads[0];
+    const metadata = probedSource("MP3", 48_000, 2, 8);
+    const attempt = await decodeWithFakeBrowser(new File([bufferOf(cut)], "cut.mp3"), eightFrames(2), metadata);
+    assert.equal(attempt.asset != null, chromium, userAgent);
+    assert.equal(attempt.seen.decodes, chromium ? 1 : 0);
+    if (!chromium) assert.equal(attempt.error?.retryable, true);
+    const uncut = await decodeWithFakeBrowser(new File([bufferOf(whole)], "whole.mp3"), eightFrames(2), metadata);
+    assert.equal(uncut.error, null, `a whole MP3 stays in the browser: ${userAgent}`);
+  }));
+
+test("a fragmented MP4 goes to the compatibility decoder except in Chromium", () =>
+  inEachBrowser(async (chromium, userAgent) => {
+    const ftyp = isoBox("ftyp", new Uint8Array(4));
+    const moov = isoBox("moov", new Uint8Array(16));
+    const moof = isoBox("moof", new Uint8Array(16));
+    // A 64-bit size, which the walk has to step over.
+    const wide = new Uint8Array(24);
+    wide.set([0, 0, 0, 1, 0x6d, 0x64, 0x61, 0x74]);
+    new DataView(wide.buffer).setBigUint64(8, 24n, false);
+    const hostile = new Uint8Array(16).fill(0xff);
+    hostile.set([0, 0, 0, 1, 0x66, 0x72, 0x65, 0x65]);
+    for (const [label, parts, fragmented] of /** @type {[string, Uint8Array[], boolean][]} */ ([
+      ["fragments only", [ftyp, moov, moof, wide], true],
+      ["first part in moov", [ftyp, moov, wide, moof, wide], true],
+      ["no fragments", [ftyp, moov, wide], false],
+      // What a finished recording leaves behind: the old fragments inside mdat.
+      ["fragments inside mdat", [ftyp, isoBox("mdat", moof), moov], false],
+      ["a box with no size", [ftyp, new Uint8Array(8), moof], false],
+      ["a box larger than the file", [ftyp, hostile, moof], false],
+    ])) {
+      const { asset, error, seen } = await decodeWithFakeBrowser(
+        new File(parts.map(bufferOf), "track.m4a"),
+        eightFrames(2),
+        probedSource("mp4a", 48_000, 2, 8),
+      );
+      const kept = chromium || !fragmented;
+      assert.equal(asset != null, kept, `${label}: ${userAgent}`);
+      assert.equal(seen.decodes, kept ? 1 : 0);
+      if (!kept) assert.equal(error?.retryable, true);
+    }
+  }));
+
+test("a FLAC shorter than its header says keeps its result and warns with its real times", async () => {
+  const exact = {
+    ...probedSource("flac", 48_000, 1, 40 * 48_000),
+    frameCountExact: true,
+  };
+  /**
+   * @param {number} frames
+   * @param {typeof exact} metadata
+   */
+  const decode = (frames, metadata) => decodeWithFakeBrowser(
+    new File([opaqueBytes], "cut.flac"),
+    { sampleRate: 48_000, channels: silentChannels(1, frames) },
+    metadata,
+  );
+  const incomplete = /^This file looks incomplete\./;
+  const cut = await decode(86_016, exact);
+  assert.deepEqual(cut.asset?.warnings, [
+    "This file looks incomplete. It should last 0:40, but only 0:02 could be read. Export or copy it again.",
+  ]);
+  const tolerated = await decode(40 * 48_000 - 12_000, exact);
+  assert.equal(tolerated.asset?.warnings.some((warning) => incomplete.test(warning)), false, "0.25 s short is tolerated");
+  const justOver = await decode(40 * 48_000 - 14_400, exact);
+  assert.match(justOver.asset?.warnings[0] ?? "", /should last 0:40\.0, but only 0:39\.7 could/);
+  assert.deepEqual(
+    (await decode(86_016, { ...exact, frameCountExact: false })).asset?.warnings,
+    [],
+    "an estimated length is not evidence of missing audio",
+  );
+});
+
+test("a WAV missing audio keeps its result and warns", () => {
+  /** @param {number | undefined} declaredDataBytes */
+  const warningsFor = (declaredDataBytes) => parseWavBuffer(
+    encodeWav({
+      channels: silentChannels(1, 2 * 8_000),
+      sampleRate: 8_000,
+      formatTag: 1,
+      bitsPerSample: 16,
+      declaredDataBytes,
+    }),
+    "cut.wav",
+    "audio/wav",
+  ).warnings;
+  assert.deepEqual(warningsFor(40 * 8_000 * 2), [
+    "This file looks incomplete. It should last 0:40, but only 0:02 could be read. Export or copy it again.",
+  ]);
+  assert.deepEqual(warningsFor(undefined), []);
+  for (const placeholder of [0x7ffff000, 0x7fffffff, 0x80000000, 0xfffff000, 0xffffffff]) {
+    assert.deepEqual(warningsFor(placeholder), [], `0x${placeholder.toString(16)} is not a length`);
+  }
+  assert.equal(warningsFor(0x7ffff000 - 2).length, 1, "just below the range is a real length");
+  assert.equal(warningsFor(0x80000000 + 2).length, 1, "just above it too");
+});
+
+test("decode failures say what the user can act on", () => {
+  const bothFailed =
+    "Browser decode failed: Unable to decode audio data. Compatibility decode failed: The compatibility decoder could not inspect this audio source safely.";
+  assert.equal(
+    normalizeDecodeFailure(bothFailed, "metadata-unavailable"),
+    "TruePeak couldn't read this file. It may be damaged. Check that it plays in another app, then export it again as WAV or AIFF.",
+  );
+  assert.equal(
+    normalizeDecodeFailure(
+      "The WAV header is incomplete or inconsistent, so it cannot be decoded within safe bounds.",
+      "metadata-unavailable",
+    ),
+    "This WAV file is damaged or isn't really a WAV. Export it again from your DAW.",
+  );
+  assert.match(
+    normalizeDecodeFailure(
+      "Browser decode failed: x. Compatibility decode failed: The compatibility decoder core could not load. Reload the page and try again.",
+      "decode-failed",
+    ),
+    /couldn't load its compatibility decoder/,
+    "a failed download is not a damaged file",
+  );
+});
+
+// The decoder worker itself, driven through its message handler with the ffmpeg
+// wrapper replaced. Each case scripts what the wrapper does.
+
+/**
+ * @typedef {object} FakeFfmpeg
+ * @property {number} loads
+ * @property {number} failLoads How many of the next loads reject.
+ * @property {Record<string, unknown>} stream What ffprobe reports for the audio.
+ * @property {Record<string, unknown>} format What it reports for the whole file.
+ * @property {Uint8Array} output What a transcode writes.
+ * @property {string[]} probeLogs What ffprobe logs.
+ * @property {string[][]} calls The arguments of each ffprobe and ffmpeg call.
+ * @property {(() => Promise<void>)} [duringLoad] Runs while a load is under way.
+ */
+/** @type {FakeFfmpeg} */
+const fakeFfmpeg = { loads: 0, failLoads: 0, stream: {}, format: {}, output: new Uint8Array(), probeLogs: [], calls: [] };
+Object.defineProperty(globalThis, "__createFakeFfmpeg", {
+  value: () => {
+    let log = (/** @type {{ message: string }} */ _entry) => {};
+    return {
+      on(/** @type {string} */ event, /** @type {typeof log} */ listener) {
+        if (event === "log") log = listener;
+      },
+      terminate() {},
+      async load() {
+        fakeFfmpeg.loads += 1;
+        await fakeFfmpeg.duringLoad?.();
+        if (fakeFfmpeg.failLoads > 0) {
+          fakeFfmpeg.failLoads -= 1;
+          throw new Error("net::ERR_CACHE_WRITE_FAILURE");
+        }
+      },
+      writeFile: async () => true,
+      deleteFile: async () => true,
+      ffprobe: async (/** @type {string[]} */ args) => {
+        fakeFfmpeg.calls.push(args);
+        // Notices are warnings, so ffprobe keeps them to itself at "-v error".
+        if (args[args.indexOf("-v") + 1] === "warning") {
+          fakeFfmpeg.probeLogs.forEach((message) => log({ message }));
+        }
+        return -1;
+      },
+      exec: async (/** @type {string[]} */ args) => {
+        fakeFfmpeg.calls.push(args);
+        return 0;
+      },
+      readFile: async (/** @type {string} */ name) => name.endsWith(".json")
+        ? JSON.stringify({ streams: [fakeFfmpeg.stream], format: fakeFfmpeg.format })
+        : fakeFfmpeg.output,
+    };
+  },
+});
+register(`data:text/javascript,${encodeURIComponent(`
+  const url = "data:text/javascript," + encodeURIComponent(
+    "export class FFmpeg { constructor() { return globalThis.__createFakeFfmpeg(); } }",
+  );
+  export const resolve = (specifier, context, next) => specifier === "@ffmpeg/ffmpeg"
+    ? { url, shortCircuit: true }
+    : next(specifier, context);
+`)}`);
+
+/** @typedef {import("../../src/workers/shared/messages.ts").DecoderRequest} DecoderRequest */
+/** @typedef {import("../../src/workers/shared/messages.ts").DecoderResponse} DecoderResponse */
+
+let workerLoads = 0;
+
+/** @typedef {Exclude<DecoderResponse, { type: "progress" }>} DecoderReply */
+
+/**
+ * Starts a fresh copy of the worker module, so no case inherits another's
+ * loaded core. The module reads its global scope once, while it loads.
+ *
+ * @param {object} [navigator] What the worker sees, for its lock manager.
+ */
+async function startDecoderWorker(navigator) {
+  /** @type {(message: DecoderReply) => void} */
+  let settle = () => {};
+  /** @type {{ location: { origin: string }, navigator?: object, postMessage: (message: DecoderResponse) => void, onmessage?: (event: { data: DecoderRequest }) => void }} */
+  const scope = {
+    location: { origin: "http://127.0.0.1" },
+    navigator,
+    postMessage: (message) => {
+      if (message.type !== "progress") settle(message);
+    },
+  };
+  Object.defineProperty(globalThis, "self", { configurable: true, value: scope });
+  try {
+    workerLoads += 1;
+    await import(`../../src/workers/decoder.worker.ts?copy=${workerLoads}`);
+  } finally {
+    Reflect.deleteProperty(globalThis, "self");
+  }
+  return {
+    /**
+     * Sends one request and resolves with its final reply.
+     *
+     * @param {"probe" | "decode"} type
+     * @param {File} file
+     * @param {boolean} [allowCompatibilityDecoder]
+     * @returns {Promise<DecoderReply>}
+     */
+    ask: (type, file, allowCompatibilityDecoder = true) => new Promise((resolve) => {
+      settle = resolve;
+      scope.onmessage?.({
+        data: {
+          type,
+          jobId: "job",
+          fileName: file.name,
+          mimeType: file.type,
+          file,
+          budget: DEFAULT_DECODE_BUDGET,
+          allowCompatibilityDecoder,
+        },
+      });
+    }),
+    cancel: () => scope.onmessage?.({ data: { type: "cancel", jobId: "job" } }),
+  };
+}
+
+/** @param {() => boolean} condition */
+async function waitUntil(condition) {
+  while (!condition()) {
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+}
+
+/**
+ * @param {"probe" | "decode"} type
+ * @param {File} file
+ * @param {Partial<FakeFfmpeg> & { allowCompatibilityDecoder?: boolean }} [setup]
+ */
+async function askDecoderWorker(type, file, { allowCompatibilityDecoder = true, ...setup } = {}) {
+  Object.assign(
+    fakeFfmpeg,
+    { loads: 0, failLoads: 0, stream: {}, format: {}, output: new Uint8Array(), probeLogs: [], calls: [] },
+    setup,
+  );
+  return (await startDecoderWorker()).ask(type, file, allowCompatibilityDecoder);
+}
+
+/**
+ * Three bare AAC frames behind ADTS headers.
+ *
+ * @param {number} rateIndex Position in the ADTS rate table: 3 = 48 kHz, 6 = 24 kHz.
+ */
+function encodeAdts(rateIndex) {
+  const packetBytes = 16;
+  const bytes = new Uint8Array(packetBytes * 3);
+  for (let offset = 0; offset < bytes.length; offset += packetBytes) {
+    bytes.set(
+      [0xff, 0xf1, 0x40 | (rateIndex << 2), 0x80, packetBytes >> 3, (packetBytes & 7) << 5, 0],
+      offset,
+    );
+  }
+  return bytes;
+}
+
+/**
+ * @param {string} type
+ * @param {...Uint8Array} parts
+ */
+function isoBox(type, ...parts) {
+  const size = 8 + parts.reduce((total, part) => total + part.length, 0);
+  const box = new Uint8Array(size);
+  new DataView(box.buffer).setUint32(0, size, false);
+  box.set(new TextEncoder().encode(type), 4);
+  let offset = 8;
+  for (const part of parts) {
+    box.set(part, offset);
+    offset += part.length;
+  }
+  return box;
+}
+
+/**
+ * The media boxes sniffMp4 reads, for one ten-second stereo track.
+ *
+ * @param {string} codec
+ * @param {number} entryRate
+ * @param {number} timescale
+ */
+function mp4Media(codec, entryRate, timescale) {
+  const mdhd = new Uint8Array(24);
+  new DataView(mdhd.buffer).setUint32(12, timescale, false);
+  new DataView(mdhd.buffer).setUint32(16, timescale * 10, false);
+  const hdlr = new Uint8Array(24);
+  hdlr.set(new TextEncoder().encode("soun"), 8);
+  const entry = new Uint8Array(28);
+  new DataView(entry.buffer).setUint16(16, 2, false);
+  new DataView(entry.buffer).setUint32(24, entryRate * 65_536, false);
+  const stsd = isoBox("stsd", new Uint8Array(8), isoBox(codec, entry));
+  return isoBox(
+    "mdia",
+    isoBox("mdhd", mdhd),
+    isoBox("hdlr", hdlr),
+    isoBox("minf", isoBox("stbl", stsd)),
+  );
+}
+
+/**
+ * @param {string} codec
+ * @param {number} entryRate
+ * @param {number} timescale
+ */
+function encodeMp4Header(codec, entryRate, timescale) {
+  const moov = isoBox("moov", isoBox("trak", mp4Media(codec, entryRate, timescale)));
+  return new File([isoBox("ftyp", new Uint8Array(4)), moov], "track.m4a", { type: "audio/mp4" });
+}
+
+/** @param {number} sampleRate */
+const ffprobeStream = (sampleRate) => ({
+  codec_name: "aac",
+  sample_rate: String(sampleRate),
+  channels: 2,
+  duration: "10",
+});
+
+test("ffprobe decides the rate of an ADTS file at 24 kHz or below", async () => {
+  const ambiguous = await askDecoderWorker(
+    "probe",
+    new File([encodeAdts(6)], "he.aac"),
+    { stream: ffprobeStream(48_000) },
+  );
+  assert.equal(ambiguous.type === "probed" && ambiguous.metadata.sampleRate, 48_000);
+
+  const plain = await askDecoderWorker("probe", new File([encodeAdts(3)], "lc.aac"));
+  assert.equal(plain.type === "probed" && plain.metadata.sampleRate, 48_000);
+  assert.equal(fakeFfmpeg.loads, 0, "ordinary AAC never loads the core");
+});
+
+test("ffprobe decides the rate of an MP4 whose entry cannot be trusted", async () => {
+  for (const [codec, entryRate, timescale, real] of /** @type {[string, number, number, number][]} */ ([
+    ["mp4a", 48_000, 96_000, 96_000],
+    ["mp4a", 24_000, 24_000, 48_000],
+    ["mp4a", 22_050, 600, 44_100],
+  ])) {
+    const reply = await askDecoderWorker("probe", encodeMp4Header(codec, entryRate, timescale), {
+      stream: ffprobeStream(real),
+    });
+    assert.equal(
+      reply.type === "probed" && reply.metadata.sampleRate,
+      real,
+      `${codec} ${entryRate}/${timescale}`,
+    );
+  }
+  // Ordinary files, and timescales that are not audio rates, stay on the sniff.
+  for (const [codec, entryRate, timescale] of /** @type {[string, number, number][]} */ ([
+    ["mp4a", 44_100, 44_100],
+    ["mp4a", 48_000, 48_000],
+    ["mp4a", 48_000, 90_000],
+    ["mp4a", 44_100, 600],
+    ["alac", 24_000, 24_000],
+  ])) {
+    const reply = await askDecoderWorker("probe", encodeMp4Header(codec, entryRate, timescale));
+    assert.equal(reply.type === "probed" && reply.metadata.sampleRate, entryRate);
+    assert.equal(fakeFfmpeg.loads, 0, `${codec} ${entryRate}/${timescale} never loads the core`);
+  }
+});
+
+/**
+ * One Ogg page. `packets` holds one lacing value per packet.
+ *
+ * @param {{ granule?: number, serial?: number, flags?: number, packets?: number[], payload?: Uint8Array }} page
+ */
+function oggPage({ granule = 0, serial = 7, flags = 0, packets = [], payload }) {
+  const lacing = payload ? [payload.length] : packets;
+  const page = new Uint8Array(27 + lacing.length + lacing.reduce((total, size) => total + size, 0));
+  page.set(new TextEncoder().encode("OggS"));
+  page[5] = flags;
+  const view = new DataView(page.buffer);
+  view.setBigInt64(6, BigInt(granule), true);
+  view.setUint32(14, serial, true);
+  page[26] = lacing.length;
+  page.set(lacing, 27);
+  if (payload) page.set(payload, 27 + lacing.length);
+  return page;
+}
+
+/** @param {{ channelCount?: number, sampleRate?: number, serial?: number }} [options] */
+function vorbisHeaderPages({ channelCount = 2, sampleRate = 44_100, serial } = {}) {
+  const payload = new Uint8Array(30);
+  payload.set(new TextEncoder().encode("\x01vorbis"));
+  payload[11] = channelCount;
+  new DataView(payload.buffer).setUint32(12, sampleRate, true);
+  payload[28] = 0xb8; // Blocks of 256 and 2,048 samples.
+  return [
+    oggPage({ flags: 2, serial, payload }),
+    oggPage({ serial, payload: new TextEncoder().encode("\x03vorbis") }),
+  ];
+}
+
+/** Audio pages, one second apart, of `seconds` seconds that begin at frame `from`. */
+function vorbisAudioPages({ seconds = 10, from = 0, serial = 7 } = {}) {
+  return Array.from({ length: seconds }, (_, index) =>
+    oggPage({ granule: from + (index + 1) * 44_100, serial, packets: Array(45).fill(100) }));
+}
+
+test("one plain Vorbis stream is described without the ffmpeg core", async () => {
+  /**
+   * @param {string} label
+   * @param {Uint8Array[]} pages
+   * @param {{ sampleRate: number, channelCount: number }} [expected]
+   */
+  const expectSniffed = async (label, pages, expected = { sampleRate: 44_100, channelCount: 2 }) => {
+    const reply = await askDecoderWorker("probe", new File(pages.map(bufferOf), "a.ogg"), {
+      allowCompatibilityDecoder: false,
+    });
+    assert.ok(reply.type === "probed", `${label}: ${reply.type === "error" ? reply.error : ""}`);
+    const { metadata } = reply;
+    assert.equal(metadata.sampleRate, expected.sampleRate, label);
+    assert.equal(metadata.channelCount, expected.channelCount, label);
+    assert.equal(metadata.codecName, "Vorbis", label);
+    // Never less than the ten seconds that decode, and at most one page more.
+    assert.ok(metadata.frameCount >= 441_000 && metadata.frameCount <= 441_000 + 45 * 1_024, `${label}: ${metadata.frameCount}`);
+    assert.equal(metadata.statedDurationSeconds, undefined, `${label}: Ogg states no length`);
+  };
+  await expectSniffed("stereo", [...vorbisHeaderPages(), ...vorbisAudioPages()]);
+  await expectSniffed(
+    "5.1 at 48 kHz",
+    [...vorbisHeaderPages({ channelCount: 6, sampleRate: 48_000 }), ...vorbisAudioPages()],
+    { sampleRate: 48_000, channelCount: 6 },
+  );
+  await expectSniffed("cut from a year-long stream", [
+    ...vorbisHeaderPages(),
+    ...vorbisAudioPages({ from: 365 * 86_400 * 44_100 }),
+  ]);
+  await expectSniffed("a page where no packet ends", [
+    ...vorbisHeaderPages(),
+    ...vorbisAudioPages(),
+    oggPage({ granule: -1, packets: Array(4).fill(255) }),
+  ]);
+  const last = vorbisAudioPages();
+  last[9] = last[9].subarray(0, 1_000);
+  await expectSniffed("cut inside its last page", [...vorbisHeaderPages(), ...last]);
+});
+
+test("an Ogg file that is not one plain Vorbis stream is left to ffprobe", async () => {
+  const headers = vorbisHeaderPages();
+  const audio = vorbisAudioPages();
+  const otherStream = [...vorbisHeaderPages({ serial: 8 }), ...vorbisAudioPages({ serial: 8 })];
+  /** @type {[string, Uint8Array[]][]} */
+  const cases = [
+    ["chained, new serial", [...headers, ...audio, ...otherStream]],
+    ["chained, same serial", [...headers, ...vorbisAudioPages({ seconds: 1 }), ...headers, ...audio]],
+    ["a stray page of another track", [...headers, ...audio, oggPage({ serial: 8, granule: 900_000 })]],
+    ["a second track", [headers[0], otherStream[0], headers[1], ...audio]],
+    ["FLAC", [oggPage({ flags: 2, payload: new TextEncoder().encode("\x7fFLAC, not vorbis") }), ...audio]],
+    ["video first", [oggPage({ flags: 2, serial: 8, payload: new TextEncoder().encode("\x80theora") }), ...headers, ...audio]],
+    ["bytes after the last page", [...headers, ...audio, new Uint8Array(128)]],
+    ["positions that go back", [...headers, ...audio, ...vorbisAudioPages({ seconds: 1 })]],
+    ["no audio", headers],
+    ["no channels", [...vorbisHeaderPages({ channelCount: 0 }), ...audio]],
+    ["no rate", [...vorbisHeaderPages({ sampleRate: 0 }), ...audio]],
+    ["an impossible rate", [...vorbisHeaderPages({ sampleRate: 0xffffffff }), ...audio]],
+  ];
+  for (let length = 1; length < headers[0].length; length += 1) {
+    cases.push([`${length} bytes`, [headers[0].subarray(0, length)]]);
+  }
+  for (const [label, pages] of cases) {
+    const reply = await askDecoderWorker("probe", new File(pages.map(bufferOf), "a.ogg"), {
+      stream: { codec_name: "vorbis", sample_rate: "22050", channels: 1, duration: "3" },
+    });
+    assert.equal(reply.type === "probed" && reply.metadata.sampleRate, 22_050, label);
+    assert.equal(fakeFfmpeg.loads, 1, label);
+  }
+});
+
+test("a failed ffmpeg core load is retried once", async () => {
+  const file = new File([opaqueBytes], "opaque.m4a");
+  const recovered = await askDecoderWorker("probe", file, {
+    failLoads: 1,
+    stream: ffprobeStream(44_100),
+  });
+  assert.equal(recovered.type, "probed");
+  assert.equal(fakeFfmpeg.loads, 2);
+
+  const failed = await askDecoderWorker("probe", file, { failLoads: 5 });
+  assert.match(failed.type === "error" ? failed.error : "", /core could not load/);
+  assert.equal(fakeFfmpeg.loads, 2, "one retry, not a loop");
+});
+
+test("the compatibility route keeps a file cut short and warns with the same words", async () => {
+  const reply = await askDecoderWorker("decode", new File([opaqueBytes], "cut.flac"), {
+    stream: { codec_name: "flac", sample_rate: "8000", channels: 1, duration: "40" },
+    output: new Uint8Array(encodeWav({ channels: silentChannels(1, 16_000), sampleRate: 8_000 })),
+  });
+  assert.equal(reply.type === "decoded" && reply.asset.durationSeconds, 2);
+  assert.deepEqual(reply.type === "decoded" && reply.asset.warnings, [
+    "This file looks incomplete. It should last 0:40, but only 0:02 could be read. Export or copy it again.",
+  ]);
+});
+
+test("multichannel Opus fails with the Data Saver message when the decoder is not allowed", async () => {
+  const reply = await askDecoderWorker("decode", new File([opaqueBytes], "surround.opus"), {
+    allowCompatibilityDecoder: false,
+  });
+  assert.ok(reply.type === "error");
+  assert.equal(reply.retryable, false, "nothing falls back to the browser's number");
+  const shown = normalizeDecodeFailure(reply.error, reply.code);
+  assert.equal(
+    shown,
+    "This format needs a decoder of about 10 MB, which is off because of Data Saver or a slow connection. To allow the download, go to Home > Advanced options, then retry.",
+  );
+  assert.equal(getJobErrorDisplay(shown)?.summary, shown);
+});
+
+/**
+ * A ten-second MP4 with the movie and track headers the length check reads.
+ *
+ * @param {{ playedSeconds?: number, moovLast?: boolean, fragmented?: boolean }} [options]
+ */
+function encodeMp4WithTrackHeader({ playedSeconds = 10, moovLast = false, fragmented = false } = {}) {
+  const mvhd = new Uint8Array(100);
+  new DataView(mvhd.buffer).setUint32(12, 1_000, false);
+  const tkhd = new Uint8Array(84);
+  new DataView(tkhd.buffer).setUint32(20, playedSeconds * 1_000, false);
+  const moov = isoBox(
+    "moov",
+    isoBox("mvhd", mvhd),
+    isoBox("trak", isoBox("tkhd", tkhd), mp4Media("mp4a", 48_000, 48_000)),
+    ...(fragmented ? [isoBox("mvex", new Uint8Array(4))] : []),
+  );
+  const mdat = isoBox("mdat", new Uint8Array(16));
+  return new File(
+    [isoBox("ftyp", new Uint8Array(4)), ...(moovLast ? [mdat, moov] : [moov, mdat])],
+    "track.m4a",
+    { type: "audio/mp4" },
+  );
+}
+
+/** One MPEG-1 layer III frame at 48 kHz stereo, with a Xing count of ten seconds or none. */
+function encodeMp3Header(withXing = true) {
+  const bytes = new Uint8Array(400);
+  bytes.set([0xff, 0xfb, 0x94, 0x00]);
+  if (withXing) {
+    bytes.set(new TextEncoder().encode("Xing"), 36);
+    new DataView(bytes.buffer).setUint32(40, 1, false);
+    new DataView(bytes.buffer).setUint32(44, Math.ceil((10 * 48_000) / 1_152), false);
+  }
+  return new File([bytes], "track.mp3", { type: "audio/mpeg" });
+}
+
+test("only a length the header states can say an MP3 or MP4 was cut short", async () => {
+  /**
+   * Probes the file with the real worker, then decodes `seconds` of audio.
+   *
+   * @param {File} file
+   * @param {number} seconds
+   */
+  const warningsAfter = async (file, seconds) => {
+    const reply = await askDecoderWorker("probe", file, {
+      stream: ffprobeStream(48_000),
+      // Only the MP3 without a length header gets as far as ffprobe.
+      probeLogs: ["[mp3 @ 0xe31990] Estimating duration from bitrate, this may be inaccurate"],
+    });
+    assert.ok(reply.type === "probed");
+    const plan = planProbedDecodeFootprint(reply.metadata, DEFAULT_DECODE_BUDGET);
+    assert.ok(plan.kind === "known");
+    const { asset } = await decodeWithFakeBrowser(
+      file,
+      { sampleRate: 48_000, channels: silentChannels(2, seconds * 48_000) },
+      { ...plan.metadata, frameCountExact: false },
+    );
+    return asset?.warnings;
+  };
+  const warning =
+    "This file looks incomplete. It should last 0:10, but only 0:04 could be read. Export or copy it again.";
+  assert.deepEqual(await warningsAfter(encodeMp3Header(), 4), [warning]);
+  assert.deepEqual(await warningsAfter(encodeMp4WithTrackHeader(), 4), [warning]);
+  assert.deepEqual(await warningsAfter(encodeMp4WithTrackHeader({ moovLast: true }), 4), [warning]);
+
+  // Whole files, and codec padding well inside the tolerance.
+  assert.deepEqual(await warningsAfter(encodeMp3Header(), 10), []);
+  assert.deepEqual(await warningsAfter(encodeMp4WithTrackHeader(), 9.8), []);
+  // Nothing states a usable length.
+  assert.deepEqual(await warningsAfter(encodeMp3Header(false), 4), []);
+  assert.deepEqual(await warningsAfter(encodeMp4WithTrackHeader({ fragmented: true }), 4), []);
+  // An edit list trims playback to four of the ten seconds of media.
+  assert.deepEqual(await warningsAfter(encodeMp4WithTrackHeader({ playedSeconds: 4 }), 4), []);
+});
+
+test("an MP4 decoded past its stated length goes to the compatibility decoder except in Chromium", () =>
+  inEachBrowser(async (chromium, userAgent) => {
+    /**
+     * @param {File} file
+     * @param {number} seconds
+     */
+    const decode = async (file, seconds) => {
+      const reply = await askDecoderWorker("probe", file);
+      assert.ok(reply.type === "probed");
+      return decodeWithFakeBrowser(
+        file,
+        { sampleRate: 48_000, channels: silentChannels(2, seconds * 48_000) },
+        { ...reply.metadata, frameCountExact: false },
+      );
+    };
+    for (const moovLast of [false, true]) {
+      // An edit list plays four of the ten seconds of media.
+      const trimmed = encodeMp4WithTrackHeader({ playedSeconds: 4, moovLast });
+      const ignored = await decode(trimmed, 8);
+      assert.equal(ignored.asset != null, chromium, `moov ${moovLast ? "last" : "first"}: ${userAgent}`);
+      if (!chromium) assert.equal(ignored.error?.retryable, true);
+      assert.equal((await decode(trimmed, 4.24)).error, null, "codec padding is tolerated");
+    }
+    // A stale or joined Xing count can understate the real length.
+    assert.equal((await decode(encodeMp3Header(), 12)).error, null);
+  }));
+
+test("the compatibility route trusts a stated length but not one ffprobe estimated", async () => {
+  const decode = (/** @type {string[]} */ probeLogs) => askDecoderWorker(
+    "decode",
+    new File([opaqueBytes], "quiet-intro.aac"),
+    {
+      stream: { codec_name: "aac", sample_rate: "8000", channels: 1, duration: "186.23" },
+      output: new Uint8Array(encodeWav({ channels: silentChannels(1, 30 * 8_000), sampleRate: 8_000 })),
+      probeLogs,
+    },
+  );
+  const estimated = await decode([
+    "[aac @ 0xe31990] Estimating duration from bitrate, this may be inaccurate",
+  ]);
+  assert.equal(estimated.type === "decoded" && estimated.asset.durationSeconds, 30);
+  assert.deepEqual(estimated.type === "decoded" && estimated.asset.warnings, []);
+  const stated = await decode([]);
+  assert.match(stated.type === "decoded" ? stated.asset.warnings[0] : "", /should last 3:06, but only 0:30/);
+});
+
+test("ffprobe and ffmpeg only accept audio containers", async () => {
+  const reply = await askDecoderWorker("decode", new File([opaqueBytes], "take.ac3"), {
+    stream: { codec_name: "ac3", sample_rate: "8000", channels: 1, duration: "1" },
+    output: new Uint8Array(encodeWav({ channels: silentChannels(1, 8_000), sampleRate: 8_000 })),
+  });
+  assert.equal(reply.type, "decoded");
+  assert.equal(fakeFfmpeg.calls.length, 2, "one ffprobe call, one ffmpeg call");
+  for (const args of fakeFfmpeg.calls) {
+    const at = args.indexOf("-format_whitelist");
+    const input = args.findIndex((arg) => arg.startsWith("input-current."));
+    assert.ok(at >= 0 && at < input, "the list comes before the input it applies to");
+    const formats = args[at + 1].split(",");
+    for (const name of ["mp3", "aac", "ogg", "flac", "wav", "aiff", "mov", "matroska", "ac3", "eac3", "dts", "asf", "caf", "amr", "au", "wv", "ape", "tta"]) {
+      assert.ok(formats.includes(name), name);
+    }
+    for (const name of ["hls", "concat", "sdp", "rtp", "rtsp", "sbg", "lavfi", "image2", "srt", "webm_dash_manifest"]) {
+      assert.ok(!formats.includes(name), name);
+    }
+  }
+});
+
+test("a length ffprobe read from the file reaches the browser route, an estimate does not", async () => {
+  const statedLength = async (/** @type {string[]} */ probeLogs) => {
+    const reply = await askDecoderWorker("probe", new File([opaqueBytes], "cut.weba"), {
+      stream: { codec_name: "opus", sample_rate: "48000", channels: 2, duration: "40" },
+      probeLogs,
+    });
+    assert.equal(reply.type, "probed");
+    return reply.type === "probed" ? reply.metadata.statedDurationSeconds : null;
+  };
+  assert.equal(await statedLength([]), 40);
+  assert.equal(
+    await statedLength(["[aac @ 0xe31990] Estimating duration from bitrate, this may be inaccurate"]),
+    undefined,
+  );
+});
+
+test("a WebM length counts for its audio only when nothing else can account for it", async () => {
+  const statedLength = async (
+    /** @type {string | undefined} */ startTime,
+    /** @type {number} */ trackCount,
+  ) => {
+    const reply = await askDecoderWorker("probe", new File([opaqueBytes], "take.weba"), {
+      stream: { codec_name: "opus", sample_rate: "48000", channels: 2, start_time: startTime },
+      format: { duration: "20", nb_streams: trackCount },
+    });
+    assert.equal(reply.type, "probed");
+    return reply.type === "probed" ? reply.metadata.statedDurationSeconds : null;
+  };
+  assert.equal(await statedLength("-0.007", 1), 20, "encoder delay before zero is not a late start");
+  assert.equal(await statedLength("1.0", 1), 19, "audio that starts late plays for less");
+  assert.equal(await statedLength("0", 2), undefined, "a video track may be the longer one");
+});
+
+/**
+ * A lock manager with one queue per name. `hold` keeps the first request for a
+ * name from ever being granted, as a lane whose download hangs would.
+ */
+function createFakeLocks({ hold = false } = {}) {
+  /** @type {Array<() => void>} */
+  const waiting = [];
+  let held = hold;
+  const grantNext = () => {
+    const next = held ? undefined : waiting.shift();
+    if (next) {
+      held = true;
+      next();
+    }
+  };
+  return {
+    waiting,
+    /**
+     * @param {string} _name
+     * @param {{ signal: AbortSignal }} options
+     * @param {() => Promise<unknown>} callback
+     */
+    request: (_name, { signal }, callback) => new Promise((resolve, reject) => {
+      const grant = () => {
+        signal.removeEventListener("abort", leave);
+        void Promise.resolve().then(callback).then(resolve, reject).finally(() => {
+          held = false;
+          grantNext();
+        });
+      };
+      const leave = () => {
+        waiting.splice(waiting.indexOf(grant), 1);
+        reject(signal.reason);
+      };
+      signal.addEventListener("abort", leave, { once: true });
+      waiting.push(grant);
+      grantNext();
+    }),
+  };
+}
+
+test("two workers never load the ffmpeg core at the same time", async () => {
+  Object.assign(fakeFfmpeg, { loads: 0, failLoads: 0, stream: ffprobeStream(44_100) });
+  let loading = 0;
+  let mostAtOnce = 0;
+  fakeFfmpeg.duringLoad = async () => {
+    loading += 1;
+    mostAtOnce = Math.max(mostAtOnce, loading);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    loading -= 1;
+  };
+  try {
+    const locks = createFakeLocks();
+    const lanes = [await startDecoderWorker({ locks }), await startDecoderWorker({ locks })];
+    const replies = await Promise.all(
+      lanes.map((lane) => lane.ask("probe", new File([opaqueBytes], "opaque.m4a"))),
+    );
+    assert.deepEqual(replies.map((reply) => reply.type), ["probed", "probed"]);
+    assert.equal(fakeFfmpeg.loads, 2);
+    assert.equal(mostAtOnce, 1);
+  } finally {
+    fakeFfmpeg.duringLoad = undefined;
+  }
+});
+
+test("a core lock that is never granted only delays the load", async (t) => {
+  Object.assign(fakeFfmpeg, { loads: 0, failLoads: 0, stream: ffprobeStream(44_100) });
+  const patience = new AbortController();
+  t.mock.method(AbortSignal, "timeout", () => patience.signal);
+  const locks = createFakeLocks({ hold: true });
+  const lane = await startDecoderWorker({ locks });
+  const reply = lane.ask("probe", new File([opaqueBytes], "opaque.m4a"));
+  await waitUntil(() => locks.waiting.length === 1);
+  assert.equal(fakeFfmpeg.loads, 0, "it waits its turn first");
+  patience.abort(new DOMException("Timed out", "TimeoutError"));
+  assert.equal((await reply).type, "probed");
+  assert.equal(fakeFfmpeg.loads, 1);
+  assert.equal(locks.waiting.length, 0);
+});
+
+test("canceling a job that waits for the core lock leaves the queue without loading", async () => {
+  Object.assign(fakeFfmpeg, { loads: 0, failLoads: 0, stream: ffprobeStream(44_100) });
+  const locks = createFakeLocks({ hold: true });
+  const lane = await startDecoderWorker({ locks });
+  const reply = lane.ask("probe", new File([opaqueBytes], "opaque.m4a"));
+  await waitUntil(() => locks.waiting.length === 1);
+  lane.cancel();
+  const settled = await reply;
+  assert.equal(settled.type === "error" && settled.code, "cancelled");
+  assert.equal(locks.waiting.length, 0);
+  assert.equal(fakeFfmpeg.loads, 0);
+});

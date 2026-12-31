@@ -5,7 +5,7 @@ export type WorkspaceScreen = "home" | "session";
 export type WorkspaceTab = "queue" | "compare" | "insights";
 export type WorkspaceDrawer = "none" | "presets" | "inspector" | "history";
 export type DetailTab = "overview" | "timeline" | "metadata";
-export type QueueFilter = "all" | "active" | "complete" | "issues";
+export type QueueFilter = "all" | "active" | "complete" | "attention" | "issues";
 export type QueueSort = "recent" | "oldest" | "status" | "integrated" | "truePeak" | "name";
 export type CompareView = "cards" | "board" | "reference" | "table";
 export type CompareSort = "integrated" | "truePeak" | "lra" | "gain" | "duration" | "name";
@@ -66,11 +66,41 @@ const COMPARE_VIEWS = new Set<CompareView>(["board", "reference", "table"]);
 const COMPARE_FILTERS = new Set<CompareFilter>(["on-target", "attention"]);
 const COMPARE_SORTS = new Set<CompareSort>(["truePeak", "lra", "gain", "duration", "name"]);
 const SORT_DIRECTIONS = new Set<SortDirection>(["asc", "desc"]);
-const QUEUE_FILTERS = new Set<QueueFilter>(["all", "active", "complete", "issues"]);
+const QUEUE_FILTERS = new Set<QueueFilter>(["all", "active", "complete", "attention", "issues"]);
 const QUEUE_SORTS = new Set<QueueSort>(["recent", "oldest", "status", "integrated", "truePeak", "name"]);
 
 function oneOf<T extends string>(value: string | null, values: ReadonlySet<T>, fallback: T): T {
   return value != null && values.has(value as T) ? value as T : fallback;
+}
+
+// The queue search text often names a file, and a reload sends the address to the
+// server. It is kept in the browser history entry instead, which stays in the
+// browser, survives a reload, and goes with Back and Forward as the address does.
+const SEARCH_STATE_KEY = "__truepeakSearch";
+
+interface WorkspaceHistoryState {
+  [SEARCH_STATE_KEY]?: string;
+}
+
+/** The address query and the entry's search text as one set of route params. */
+export function readWorkspaceEntry(query: string, state: WorkspaceHistoryState | null) {
+  const params = new URLSearchParams(query);
+  const search = state?.[SEARCH_STATE_KEY];
+  // Only a link from an older version still has the text in its address.
+  if (search && !params.has("search")) {
+    params.set("search", search);
+  }
+  return params;
+}
+
+/** Splits route params into the address query and what its history entry keeps. */
+export function writeWorkspaceEntry(params: URLSearchParams) {
+  const address = new URLSearchParams(params);
+  const search = address.get("search");
+  address.delete("search");
+  const query = address.toString();
+  const state: WorkspaceHistoryState | null = search ? { [SEARCH_STATE_KEY]: search } : null;
+  return { query: query ? `?${query}` : "", state };
 }
 
 export function parseWorkspaceRoute(
@@ -139,6 +169,8 @@ export interface NormalizeWorkspaceRouteOptions {
   completedJobIds: ReadonlySet<string>;
   historyEnabled: boolean;
   jobIds: ReadonlySet<string>;
+  /** The reference after following a restored row to the file that replaced it. */
+  resolvedReferenceId: string | null;
   resolvedSelectedJobId: string | null;
   restoreSettled: boolean;
   selectedJobAvailable: boolean;
@@ -214,7 +246,8 @@ export function normalizeWorkspaceRoute(
     }
 
     if (route.referenceId && !options.completedJobIds.has(route.referenceId)) {
-      updates.reference = null;
+      const resolved = options.resolvedReferenceId;
+      updates.reference = resolved && options.completedJobIds.has(resolved) ? resolved : null;
     }
   }
 

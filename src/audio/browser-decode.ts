@@ -3,7 +3,10 @@ import {
   DecodeResourceError,
   assertDecodedFootprint,
   assertSourceWithinBudget,
-  inspectAudioContainer,
+  describeIncompleteAudio,
+  isDecodeCutShort,
+  isDecodeTooLong,
+  readFlacStreamInfo,
   resolveDecodeBudget,
   throwIfAborted,
   validateDecodeProbeMetadata,
@@ -18,7 +21,14 @@ const AIFF_EXTENSIONS = new Set(["aif", "aiff", "aifc"]);
 const CHANNEL_COPY_CHUNK_SAMPLES = 1024 * 1024;
 const numberFormatter = new Intl.NumberFormat("en-GB");
 
-interface BrowserSourceMetadata extends DecodeProbeMetadata {
+interface BrowserSourceMetadata {
+  sampleRate: number;
+  channelCount: number;
+  /** Null when the header states a rate but no length. */
+  frameCount: number | null;
+  durationSeconds: number | null;
+  codecName?: string;
+  statedDurationSeconds?: number;
   bitDepth?: number;
   label: string;
   frameCountExact: boolean;
@@ -98,18 +108,206 @@ function getDecodeContextConstructors() {
 // Exported for the fuzz suite: this runs on the main thread against untrusted
 // bytes before the browser decoder sees them, so it gets fuzzed directly.
 export function parseFlacStreamInfo(buffer: ArrayBuffer): FlacStreamInfo | null {
-  const metadata = inspectAudioContainer(buffer);
-  return metadata?.container === "flac"
-      ? {
-        sampleRate: metadata.sampleRate,
-        channelCount: metadata.channelCount,
-        bitDepth: metadata.bitDepth,
-        frameCount: metadata.frameCount,
-        durationSeconds: metadata.durationSeconds,
+  const info = readFlacStreamInfo(new DataView(buffer));
+  return info
+    ? {
+        ...info,
+        durationSeconds:
+          info.frameCount == null ? null : info.frameCount / info.sampleRate,
+        codecName: "flac",
         label: "FLAC STREAMINFO",
-        frameCountExact: true,
+        frameCountExact: info.frameCount != null,
       }
     : null;
+}
+
+// Measured with a different tone in each channel, and with cut and edited files:
+//   - Above stereo, Chromium returns FLAC, Vorbis and AAC in WAVE order, except
+//     7-channel AAC, and reorders Opus. Firefox leaves Vorbis in its own order,
+//     which puts the LFE on a weighted channel. Its AAC comes from the operating
+//     system, so only its FLAC is trusted.
+//   - Firefox turns the missing start of a cut MP3 into a burst of noise, which
+//     reads as a true peak up to 19 dB too high, plays an MP4 on past the end of
+//     its edit list, and can stop after the first part of a fragmented MP4.
+//     Chromium gets all three right.
+// Wrong output looks like any other audio and no feature test exposes it, so this
+// goes by the browser's name. Safari's own decoder has not been measured. Chrome on
+// iOS says "CriOS" and runs on WebKit, so it does not count as Chromium.
+function isChromium() {
+  return typeof navigator !== "undefined" && /Chrome\//.test(navigator.userAgent);
+}
+
+/** Whether a source has a channel order this browser cannot be trusted with. */
+export function needsCompatibilityChannelOrder(
+  source: { codecName?: string; channelCount: number } | null,
+) {
+  if (source == null || source.channelCount <= 2) {
+    return false;
+  }
+  const codecName = source.codecName ?? "";
+  return !(
+    /^flac$/i.test(codecName) ||
+    (isChromium() &&
+      (/^vorbis$/i.test(codecName) ||
+        (/^(?:aac|mp4a)/i.test(codecName) && source.channelCount !== 7)))
+  );
+}
+
+function assertBrowserChannelOrder(codecName: string | undefined, channelCount: number) {
+  if (needsCompatibilityChannelOrder({ codecName, channelCount })) {
+    throw new DecodeResourceError(
+      "decode-failed",
+      `This browser does not return this ${channelCount}-channel audio in a reliable channel order, so it needs the compatibility decoder.`,
+      true,
+    );
+  }
+}
+
+function asciiMatches(bytes: Uint8Array, offset: number, text: string) {
+  for (let index = 0; index < text.length; index += 1) {
+    if (bytes[offset + index] !== text.charCodeAt(index)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Random bytes hold one "O" in 256, so 1.5 GiB of ordinary audio stays under this.
+// A file filled with them would otherwise freeze the page for most of a minute.
+const MAX_OPUS_MARKER_CANDIDATES = 8_000_000;
+
+/**
+ * Names the codec of a source no probe could describe, which is every file that
+ * needs ffprobe while Data Saver keeps it off. Opus is looked for in the whole
+ * file, because missing it would give a wrong reading: OpusHead is in Ogg and
+ * WebM, dOps in MP4. What is left is AAC as far as the channel order goes.
+ */
+function findCodecName(input: ArrayBuffer) {
+  const bytes = new Uint8Array(input);
+  const view = new DataView(input);
+  let candidates = 0;
+  for (let at = bytes.indexOf(0x4f); at >= 0; at = bytes.indexOf(0x4f, at + 1)) {
+    candidates += 1;
+    // Calling the unread rest Opus sends surround audio to the compatibility decoder.
+    if (candidates > MAX_OPUS_MARKER_CANDIDATES) {
+      return "opus";
+    }
+    // A dOps box above stereo has an exact size, which rules out stray bytes.
+    if (
+      asciiMatches(bytes, at, "OpusHead") ||
+      (at >= 5 &&
+        asciiMatches(bytes, at - 1, "dOps") &&
+        view.getUint32(at - 5, false) === 21 + bytes[at + 4])
+    ) {
+      return "opus";
+    }
+  }
+  const head = new TextDecoder("latin1").decode(bytes.subarray(0, 64 * 1024));
+  return /\x7fFLAC|A_FLAC/.test(head)
+    ? "flac"
+    : /\x01vorbis|A_VORBIS/.test(head) ? "vorbis" : "aac";
+}
+
+function isMp4Source(input: ArrayBuffer) {
+  return asciiMatches(new Uint8Array(input), 4, "ftyp");
+}
+
+/** Whether an MP4 keeps its audio in fragments: a `moof` box at the top level. */
+function isFragmentedMp4(input: ArrayBuffer) {
+  const view = new DataView(input);
+  let offset = 0;
+  while (offset + 8 <= view.byteLength) {
+    if (view.getUint32(offset + 4, false) === 0x6d6f6f66) {
+      return true;
+    }
+    let size = view.getUint32(offset, false);
+    if (size === 1 && offset + 16 <= view.byteLength) {
+      size = Number(view.getBigUint64(offset + 8, false));
+    }
+    if (size < 8) {
+      return false;
+    }
+    offset += size;
+  }
+  return false;
+}
+
+const MPEG1_LAYER3_KBPS = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+const MPEG2_LAYER3_KBPS = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+
+/** Reads an MPEG 1, 2 or 2.5 Layer III frame header. Free format is not read. */
+function readMp3Frame(bytes: Uint8Array, offset: number) {
+  if (
+    offset + 6 > bytes.length ||
+    bytes[offset] !== 0xff ||
+    (bytes[offset + 1] & 0xe6) !== 0xe2
+  ) {
+    return null;
+  }
+  const version = (bytes[offset + 1] >> 3) & 0x3;
+  const rateIndex = (bytes[offset + 2] >> 2) & 0x3;
+  const mpeg1 = version === 3;
+  const kbps = (mpeg1 ? MPEG1_LAYER3_KBPS : MPEG2_LAYER3_KBPS)[bytes[offset + 2] >> 4];
+  if (version === 1 || rateIndex === 3 || !kbps) {
+    return null;
+  }
+  const sampleRate =
+    [44_100, 48_000, 32_000][rateIndex] / (mpeg1 ? 1 : version === 2 ? 2 : 4);
+  const padding = (bytes[offset + 2] >> 1) & 0x1;
+  const mono = bytes[offset + 3] >> 6 === 3;
+  return {
+    mpeg1,
+    // Two CRC bytes follow the header when the protection bit is clear.
+    sideInfoOffset: offset + ((bytes[offset + 1] & 0x1) === 1 ? 4 : 6),
+    sideInfoBytes: mpeg1 ? (mono ? 17 : 32) : mono ? 9 : 17,
+    end: offset + Math.floor(((mpeg1 ? 144 : 72) * kbps * 1000) / sampleRate) + padding,
+  };
+}
+
+/**
+ * Whether an MP3 opens with a Xing or Info header but its first audio frame still
+ * points at data from before the file began (`main_data_begin` above zero). Tools
+ * that cut an MP3 without re-encoding it leave files like this.
+ */
+export function startsWithMissingMp3Data(input: ArrayBuffer) {
+  const bytes = new Uint8Array(input);
+  // Taggers can leave several ID3v2 tags in a row. The size bytes hold 7 bits each,
+  // and a flag says that 10 bytes of footer follow.
+  let start = 0;
+  while (
+    start + 10 <= bytes.length &&
+    asciiMatches(bytes, start, "ID3") &&
+    (bytes[start + 6] | bytes[start + 7] | bytes[start + 8] | bytes[start + 9]) < 0x80
+  ) {
+    start +=
+      10 +
+      ((bytes[start + 6] << 21) | (bytes[start + 7] << 14) | (bytes[start + 8] << 7) | bytes[start + 9]) +
+      ((bytes[start + 5] & 0x10) !== 0 ? 10 : 0);
+  }
+  const scanEnd = Math.min(bytes.length, start + 256 * 1024);
+  for (let offset = start; offset < scanEnd; offset += 1) {
+    const header = readMp3Frame(bytes, offset);
+    const audio = header && readMp3Frame(bytes, header.end);
+    if (!header || !audio) {
+      continue;
+    }
+    // Encoders place the tag after the side info, with or without a CRC gap.
+    const tagged = [offset + 4, header.sideInfoOffset].some((base) => {
+      const tag = base + header.sideInfoBytes;
+      return asciiMatches(bytes, tag, "Xing") || asciiMatches(bytes, tag, "Info");
+    });
+    const mainDataBegin = audio.mpeg1
+      ? (bytes[audio.sideInfoOffset] << 1) | (bytes[audio.sideInfoOffset + 1] >> 7)
+      : bytes[audio.sideInfoOffset];
+    return tagged && mainDataBegin > 0;
+  }
+  return false;
+}
+
+function isMp3Source(metadata: BrowserSourceMetadata | null, file: File) {
+  return metadata?.codecName
+    ? /^mp3/i.test(metadata.codecName)
+    : /\.mp3$/i.test(file.name) || /^audio\/(?:mpeg|mp3)$/i.test(file.type);
 }
 
 // Bounded grace an already-aborted browser decode is given to actually drain
@@ -309,17 +507,24 @@ function createDecodeContext(
 async function copyChannelWithYield(
   source: Float32Array,
   signal: AbortSignal,
+  measurePeak: boolean,
 ) {
   const copy = new Float32Array(source.length);
+  let peak = 0;
   for (let offset = 0; offset < source.length; offset += CHANNEL_COPY_CHUNK_SAMPLES) {
     throwIfAborted(signal);
     const end = Math.min(source.length, offset + CHANNEL_COPY_CHUNK_SAMPLES);
     copy.set(source.subarray(offset, end), offset);
+    if (measurePeak) {
+      for (let index = offset; index < end; index += 1) {
+        peak = Math.max(peak, Math.abs(copy[index]));
+      }
+    }
     if (end < source.length) {
       await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
     }
   }
-  return copy;
+  return { copy, peak };
 }
 
 export async function decodeAudioFileInBrowser(
@@ -350,9 +555,30 @@ export async function decodeAudioFileInBrowser(
           frameCountExact: suppliedMetadata.frameCountExact ?? false,
         }
       : parsedFlacMetadata;
-    if (sourceMetadata) {
+    if (sourceMetadata?.frameCount != null) {
       validateDecodeProbeMetadata(sourceMetadata, budget, sourceMetadata.label);
     }
+    if (sourceMetadata) {
+      assertBrowserChannelOrder(sourceMetadata.codecName, sourceMetadata.channelCount);
+    }
+    const mp3Source = isMp3Source(sourceMetadata, file);
+    if (mp3Source && !isChromium() && startsWithMissingMp3Data(input)) {
+      throw new DecodeResourceError(
+        "decode-failed",
+        "This MP3 was cut without re-encoding, and this browser can add noise at the start of such files, so it needs the compatibility decoder.",
+        true,
+      );
+    }
+    if (!isChromium() && isFragmentedMp4(input)) {
+      throw new DecodeResourceError(
+        "decode-failed",
+        "This MP4 is stored in fragments, and this browser can stop after the first one, so it needs the compatibility decoder.",
+        true,
+      );
+    }
+    // decodeAudioData detaches the input, so read these first.
+    const mp4Source = isMp4Source(input);
+    const codecName = sourceMetadata?.codecName ?? findCodecName(input);
     const contextState = createDecodeContext(contextConstructors, sourceMetadata);
     cleanupContext = contextState.cleanup;
     const decoded = await waitForBrowserDecodeDrain(
@@ -361,6 +587,26 @@ export async function decodeAudioFileInBrowser(
     );
     throwIfAborted(decodeSignal.signal);
     const channelCount = decoded.numberOfChannels;
+    // A source no probe could describe, or whose header understates its channels.
+    assertBrowserChannelOrder(codecName, channelCount);
+    const statedSeconds = sourceMetadata?.statedDurationSeconds ??
+      (sourceMetadata?.frameCountExact ? sourceMetadata.durationSeconds : null);
+    // Audio past the end of an edit list. Chromium follows those, so there a longer
+    // decode only means the header understates the length. Other formats are left
+    // alone: a stale or joined MP3 header can understate it too.
+    if (
+      mp4Source &&
+      !isChromium() &&
+      sourceMetadata != null &&
+      statedSeconds != null &&
+      isDecodeTooLong(statedSeconds, decoded.duration, sourceMetadata.sampleRate)
+    ) {
+      throw new DecodeResourceError(
+        "decode-failed",
+        "This browser read audio that the file's edit list leaves out, so it needs the compatibility decoder.",
+        true,
+      );
+    }
     assertDecodedFootprint(
       {
         frameCount: decoded.length,
@@ -390,9 +636,16 @@ export async function decodeAudioFileInBrowser(
     );
 
     const channels: Float32Array[] = [];
+    let samplePeak = 0;
     for (const [index, channelView] of channelViews.entries()) {
       throwIfAborted(decodeSignal.signal);
-      channels.push(await copyChannelWithYield(channelView, decodeSignal.signal));
+      const { copy, peak } = await copyChannelWithYield(
+        channelView,
+        decodeSignal.signal,
+        mp3Source,
+      );
+      channels.push(copy);
+      samplePeak = Math.max(samplePeak, peak);
       if (index + 1 < channelViews.length) {
         await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
       }
@@ -411,9 +664,16 @@ export async function decodeAudioFileInBrowser(
     );
 
     const decodeNotes = [
-      "Decoded with the browser audio decoder. Container-level metadata may be reduced compared with the dedicated container parser.",
+      "Browsers report less about a file than reading it directly does, so some details may be missing.",
     ];
     const warnings: string[] = [];
+    const cutShort =
+      sourceMetadata != null &&
+      statedSeconds != null &&
+      isDecodeCutShort(statedSeconds, decoded.duration, sourceMetadata.sampleRate);
+    if (cutShort) {
+      warnings.push(describeIncompleteAudio(statedSeconds, decoded.duration));
+    }
     if (primaryError) {
       decodeNotes.unshift(`Fallback used after another decoder failed: ${primaryError}`);
     }
@@ -436,11 +696,25 @@ export async function decodeAudioFileInBrowser(
           `Browser decoder returned ${decoded.numberOfChannels} channel${decoded.numberOfChannels === 1 ? "" : "s"} after source metadata reported ${sourceMetadata.channelCount}.`,
         );
       }
-      if (sourceMetadata.frameCountExact && decoded.length !== sourceMetadata.frameCount) {
+      if (
+        !cutShort &&
+        sourceMetadata.frameCountExact &&
+        sourceMetadata.frameCount != null &&
+        decoded.length !== sourceMetadata.frameCount
+      ) {
         warnings.push(
           `Browser decoder returned ${numberFormatter.format(decoded.length)} frames after source metadata reported ${numberFormatter.format(sourceMetadata.frameCount)}; analysis uses the decoded PCM frame count.`,
         );
       }
+    } else {
+      warnings.push(
+        `This file's sample rate could not be read, so the browser decoded it at this device's rate of ${numberFormatter.format(decoded.sampleRate)} Hz. If the source uses another rate, it was resampled and its peaks may differ.`,
+      );
+    }
+    if (mp3Source && samplePeak === 1) {
+      warnings.push(
+        "This browser limits MP3 decoding to 0 dBFS and this file reaches that limit, so its real peak may be higher. For the exact value, choose Compatibility first in Home > Advanced options, then analyze the file again.",
+      );
     }
 
     return toTransferAsset({
@@ -448,14 +722,16 @@ export async function decodeAudioFileInBrowser(
       mimeType: file.type || "application/octet-stream",
       sourceFormat: inferSourceFormat(file.name),
       sampleRate: decoded.sampleRate,
+      // 32 is the float decode buffer. getSourceBitDepth in export.ts reads it as
+      // an unknown source depth for every decoder except the native parsers.
       bitDepth: sourceMetadata?.bitDepth ?? 32,
       durationSeconds: decoded.duration,
       frameCount: decoded.length,
       channelCount,
-      channelLayout: deriveChannelLayout(channelCount, null),
+      channelLayout: deriveChannelLayout(channelCount, null, "wave"),
       decoderMode: "browser-audio",
       decoderLabel: "Browser audio decoder",
-      decoderSummary: "Decoded through the browser codec stack for fast in-browser compatibility.",
+      decoderSummary: "Decoded by this browser.",
       decodeNotes,
       warnings,
       channels,

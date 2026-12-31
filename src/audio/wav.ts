@@ -5,6 +5,7 @@ import {
   readSafeUint64,
   type BeforePcmAllocation,
 } from "@/audio/container-chunks";
+import { describeIncompleteAudio } from "@/audio/decode-budget-core";
 import type { DecodedAudioAsset, SourceFormat } from "@/types/audio";
 
 const WAVE_FORMAT_PCM = 0x0001;
@@ -90,6 +91,16 @@ function decodePcmToPlanar(
   }
 
   return { channels, frameCount };
+}
+
+// Streaming writers cannot go back to fill in the data size, so they leave a
+// value near the signed (SoX, arecord) or unsigned (ffmpeg) 32-bit limit. It says
+// nothing about missing audio.
+function isPlaceholderDataSize(size: number) {
+  return (
+    (size >= 0x7ffff000 && size <= 0x80000000) ||
+    (size >= 0xfffff000 && size <= 0xffffffff)
+  );
 }
 
 export function parseWavBuffer(
@@ -274,6 +285,13 @@ export function parseWavBuffer(
     );
   }
 
+  // Under a millisecond short is padding.
+  const declaredSeconds = Math.floor(data.size / frameStride) / sampleRate;
+  const decodedSeconds = decoded.frameCount / sampleRate;
+  if (!isPlaceholderDataSize(data.size) && declaredSeconds - decodedSeconds >= 0.001) {
+    warnings.push(describeIncompleteAudio(declaredSeconds, decodedSeconds));
+  }
+
   return {
     fileName,
     mimeType,
@@ -286,7 +304,7 @@ export function parseWavBuffer(
     channelLayout,
     decoderMode: "native-parser",
     decoderLabel: sourceFormat === "rf64" ? "RF64 parser" : "WAV parser",
-    decoderSummary: "Decoded directly from the original PCM container without transcoding.",
+    decoderSummary: "Read directly from the file, without converting it.",
     decodeNotes: [],
     warnings,
     channels: decoded.channels,

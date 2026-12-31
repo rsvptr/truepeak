@@ -265,8 +265,6 @@ async function testStoreDistinguishesUnavailableAndEmpty() {
     assert.equal(read.status, "unavailable");
     assert.equal(emptyWrite.status, "empty");
     assert.equal(emptyDelete.status, "empty");
-    assert.equal(await storeModule.persistLiveSessionJobs([job]), false);
-    assert.equal(await storeModule.removeLiveSessionJobs([job.id]), false);
   });
 }
 
@@ -1820,7 +1818,977 @@ async function testPlainReloadStillRestoresOwnRowsAfterNonceChanges() {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Lock-backed liveness (audit R2, R5, R9). Each simulated tab is a separate
+// module instance holding a lock in one shared fake LockManager, with its own
+// window so its page events can be fired. Closing a tab drops its lock, as the
+// browser does for a closed, reloaded, or crashed page.
+// ---------------------------------------------------------------------------
+
+const OWNER_LOCK_PREFIX = "truepeak-live-session-owner:";
+
+function makeFakeLocks() {
+  /** @type {Map<string, true>} */
+  const held = new Map();
+  return {
+    held,
+    /**
+     * @param {string} name
+     * @param {() => Promise<unknown>} callback
+     */
+    request: async (name, callback) => {
+      await Promise.resolve();
+      held.set(name, true);
+      await callback();
+      held.delete(name);
+    },
+    query: async () => ({ held: [...held.keys()].map((name) => ({ name })), pending: [] }),
+  };
+}
+
+function makeFakeLocalStorage() {
+  /** @type {Map<string, string>} */
+  const map = new Map();
+  return {
+    get length() {
+      return map.size;
+    },
+    /** @param {number} index */
+    key: (index) => [...map.keys()][index] ?? null,
+    /** @param {string} key */
+    getItem: (key) => map.get(key) ?? null,
+    /**
+     * @param {string} key
+     * @param {string} value
+     */
+    setItem: (key, value) => void map.set(key, String(value)),
+    /** @param {string} key */
+    removeItem: (key) => void map.delete(key),
+  };
+}
+
+/**
+ * @typedef {{
+ *   disk: MemDisk,
+ *   locks: ReturnType<typeof makeFakeLocks>,
+ *   storage: ReturnType<typeof makeFakeLocalStorage>,
+ *   openTab: (label: string, sessionStorage?: unknown) => Promise<any>,
+ *   tick: () => Promise<number>,
+ * }} FakeBrowser
+ */
+
+/**
+ * @param {MemRecord[]} rows
+ * @param {(browser: FakeBrowser) => Promise<void>} run
+ */
+async function withFakeBrowser(rows, run) {
+  const disk = ownershipDisk(rows);
+  const locks = makeFakeLocks();
+  const storage = makeFakeLocalStorage();
+  const realSetInterval = globalThis.setInterval;
+  const indexedDb = createMemoryIndexedDb(disk);
+  let databaseOpens = 0;
+  const openDatabase = indexedDb.open.bind(indexedDb);
+  indexedDb.open = (name, version) => {
+    databaseOpens += 1;
+    return openDatabase(name, version);
+  };
+  /** @type {(() => void)[]} */
+  const intervals = [];
+  /** @type {Record<string, unknown>} */
+  const globals = {
+    indexedDB: indexedDb,
+    localStorage: storage,
+    navigator: { locks },
+    sessionStorage: makeFakeSessionStorage(),
+    window: {},
+    // The heartbeat timer must not keep this process running.
+    setInterval: (/** @type {() => void} */ callback, /** @type {number} */ delay) => {
+      intervals.push(callback);
+      const timer = realSetInterval(callback, delay);
+      timer.unref();
+      return timer;
+    },
+  };
+  const previous = Object.keys(globals).map(
+    (key) => /** @type {const} */ ([key, Object.getOwnPropertyDescriptor(globalThis, key)]),
+  );
+  const define = (/** @type {string} */ key, /** @type {unknown} */ value) =>
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  Object.entries(globals).forEach(([key, value]) => define(key, value));
+
+  /**
+   * @param {string} label
+   * @param {unknown} [sessionStorageMock] pass another tab's to model a duplicate
+   */
+  const openTab = async (label, sessionStorageMock = makeFakeSessionStorage()) => {
+    /** @type {Record<string, ((event: { persisted: boolean }) => void)[]>} */
+    const listeners = {};
+    define("sessionStorage", sessionStorageMock);
+    define("window", {
+      /**
+       * @param {string} type
+       * @param {(event: { persisted: boolean }) => void} listener
+       */
+      addEventListener: (type, listener) => {
+        (listeners[type] ??= []).push(listener);
+      },
+    });
+    const store = await freshStoreModule(`locks-${label}`);
+    store.startTabOwnership();
+    // Resolves (and caches) this tab's owner id while its sessionStorage is set.
+    const { ownerId } = store.currentOwnershipStamp();
+    await waitUntil(() => locks.held.has(OWNER_LOCK_PREFIX + ownerId), `${label} to hold its lock`);
+    return {
+      store,
+      ownerId,
+      close: () => locks.held.delete(OWNER_LOCK_PREFIX + ownerId),
+      /**
+       * @param {string} type
+       * @param {boolean} persisted
+       */
+      fire: async (type, persisted) => {
+        (listeners[type] ?? []).forEach((listener) => listener({ persisted }));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      },
+    };
+  };
+
+  // Runs every heartbeat timer once and resolves with how often that opened the
+  // database, which nothing can be written without.
+  const tick = async () => {
+    const before = databaseOpens;
+    intervals.forEach((callback) => callback());
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    return databaseOpens - before;
+  };
+
+  try {
+    await run({ disk, locks, storage, openTab, tick });
+  } finally {
+    previous.forEach(([key, descriptor]) => {
+      if (descriptor) {
+        Object.defineProperty(globalThis, key, descriptor);
+      } else {
+        Reflect.deleteProperty(globalThis, key);
+      }
+    });
+  }
+}
+
+/** @param {MemDisk} disk */
+function jobIdsOnDisk(disk) {
+  return [...diskStore(disk, "jobs").records.keys()].sort();
+}
+
+async function testClosedTabRowsAreClearedDespiteAFreshHeartbeat() {
+  await withFakeBrowser([], async ({ disk, openTab }) => {
+    const first = await openTab("closed-first");
+    await first.store.writeLiveSessionJobs([validStoredJob("a"), validStoredJob("b"), validStoredJob("c")]);
+    first.close();
+
+    const second = await openTab("closed-second");
+    const removed = await second.store.deleteLiveSessionJobs(["a"]);
+    assert.equal(removed.count, 1, "Remove deletes a closed tab's row straight away");
+    const cleared = await second.store.clearLiveSessionStore();
+    assert.equal(cleared.count, 2, "so does Clear session");
+    assert.equal(cleared.keptForPeersCount, undefined);
+    assert.deepEqual(jobIdsOnDisk(disk), []);
+  });
+}
+
+async function testClosedTabRowsAreAdoptedOnRestore() {
+  await withFakeBrowser([], async ({ disk, openTab }) => {
+    const first = await openTab("adopt-first");
+    await first.store.writeLiveSessionJobs([validStoredJob("a")]);
+    first.close();
+    const second = await openTab("adopt-second");
+    const restored = await second.store.readLiveSessionJobs();
+    assert.equal(restored.jobs.length, 1);
+    assert.equal(diskRowOwnerId(disk, "jobs", "a"), second.ownerId);
+  });
+}
+
+async function testOpenTabRowsAreKeptAndReportedHoweverOldTheirHeartbeat() {
+  await withFakeBrowser([], async ({ disk, openTab }) => {
+    const hidden = await openTab("open-hidden");
+    await hidden.store.writeLiveSessionJobs([validStoredJob("a"), validStoredJob("b")]);
+    // A frozen or throttled tab stops refreshing its heartbeat but keeps its lock.
+    for (const id of ["a", "b"]) {
+      diskRow(disk, "jobs", id).heartbeatMs = Date.now() - 60 * 60_000;
+    }
+    diskStore(disk, "quarantine").records.set("bad", {
+      ...storedRow("bad", hidden.ownerId, 0),
+      ownerLock: hidden.ownerId,
+    });
+
+    const other = await openTab("open-other");
+    await other.store.writeLiveSessionJobs([validStoredJob("mine")]);
+    await other.store.readLiveSessionJobs();
+    const removed = await other.store.deleteLiveSessionJobs(["a"]);
+    assert.equal(removed.count, 0);
+    assert.equal(removed.keptForPeersCount, 1, "a kept row is reported to the caller");
+    const cleared = await other.store.clearLiveSessionStore();
+    assert.equal(cleared.count, 1, "only the clearing tab's own row goes");
+    assert.equal(cleared.keptForPeersCount, 3, "two live rows and one set-aside row were kept");
+    assert.deepEqual(jobIdsOnDisk(disk), ["a", "b"]);
+    assert.equal(diskStore(disk, "quarantine").records.has("bad"), true);
+  });
+}
+
+async function testIdleTabThatHoldsItsLockWritesNothing() {
+  await withFakeBrowser([], async ({ disk, openTab, tick }) => {
+    const tab = await openTab("idle-locked");
+    await tab.store.writeLiveSessionJobs([validStoredJob("a")]);
+    diskRow(disk, "jobs", "a").heartbeatMs = 0;
+    assert.deepEqual([await tick(), await tick()], [0, 0]);
+    assert.equal(diskRow(disk, "jobs", "a").heartbeatMs, 0);
+
+    // The refresh that follows a restore is not a tick and still runs once.
+    await tab.store.readLiveSessionJobs();
+    await waitUntil(() => Number(diskRow(disk, "jobs", "a").heartbeatMs) > 0, "the refresh after a restore");
+    assert.equal(await tick(), 0);
+  });
+}
+
+async function testTabWithoutALockKeepsRefreshing() {
+  await withFakeBrowser([], async ({ disk, tick }) => {
+    Object.defineProperty(globalThis, "navigator", { configurable: true, writable: true, value: {} });
+    const store = await freshStoreModule("idle-unlocked");
+    store.startTabOwnership();
+    await store.writeLiveSessionJobs([validStoredJob("a")]);
+    for (let round = 0; round < 2; round += 1) {
+      diskRow(disk, "jobs", "a").heartbeatMs = 0;
+      assert.equal(await tick(), 1);
+      await waitUntil(() => Number(diskRow(disk, "jobs", "a").heartbeatMs) > 0, "the heartbeat to advance");
+    }
+  });
+}
+
+async function testRowsStampedBeforeTheLockWasGrantedAreStampedAgain() {
+  await withFakeBrowser([], async ({ disk, locks, tick }) => {
+    /** @type {Deferred<void>} */
+    const granted = deferred();
+    const { request } = locks;
+    locks.request = async (name, callback) => {
+      await granted.promise;
+      return request(name, callback);
+    };
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      writable: true,
+      value: { addEventListener: () => undefined },
+    });
+    const store = await freshStoreModule("late-lock");
+    store.startTabOwnership();
+    await store.writeLiveSessionJobs([validStoredJob("a")]);
+    assert.equal(diskRow(disk, "jobs", "a").ownerLock, null, "written without waiting for ever");
+
+    granted.resolve();
+    await waitUntil(() => locks.held.size === 1, "the late lock");
+
+    // The refresh that would add the claim fails, so the next tick tries again.
+    const { transaction } = MemDatabase.prototype;
+    let failures = 0;
+    MemDatabase.prototype.transaction = () => {
+      failures += 1;
+      throw new Error("synthetic transaction failure");
+    };
+    try {
+      await tick();
+      await waitUntil(() => failures === 1, "the refresh to fail");
+    } finally {
+      MemDatabase.prototype.transaction = transaction;
+    }
+    assert.equal(diskRow(disk, "jobs", "a").ownerLock, null);
+
+    assert.equal(await tick(), 1);
+    await waitUntil(() => diskRow(disk, "jobs", "a").ownerLock !== null, "the row to claim the lock");
+    assert.equal(await tick(), 0, "and after that the tab is quiet");
+  });
+}
+
+async function testHeartbeatResumesWithoutTheLockAndStopsWithIt() {
+  await withFakeBrowser([], async ({ disk, openTab, tick }) => {
+    const tab = await openTab("lock-returns");
+    await tab.store.writeLiveSessionJobs([validStoredJob("a")]);
+    await tab.fire("pagehide", true);
+    assert.equal(await tick(), 1, "no lock, so the heartbeat matters again");
+    await waitUntil(() => diskRow(disk, "jobs", "a").ownerLock === null, "the claim to be withdrawn");
+    await tab.fire("pageshow", true);
+    assert.equal(await tick(), 1);
+    await waitUntil(() => diskRow(disk, "jobs", "a").ownerLock === tab.ownerId, "the claim to return");
+    assert.equal(await tick(), 0);
+  });
+}
+
+async function testUnansweredLockQueryKeepsLockStampedRows() {
+  const longAgo = Date.now() - 60 * 60_000;
+  await withFakeBrowser(
+    [storedRow("no-lock-stale", "tab-old", longAgo)],
+    async ({ disk, locks, openTab }) => {
+      const idle = await openTab("unanswered-idle");
+      await idle.store.writeLiveSessionJobs([validStoredJob("a")]);
+      diskRow(disk, "jobs", "a").heartbeatMs = longAgo;
+
+      const other = await openTab("unanswered-other");
+      const { query } = locks;
+      locks.query = async () => {
+        throw new Error("synthetic query failure");
+      };
+      const cleared = await other.store.clearLiveSessionStore();
+      assert.equal(cleared.count, 1, "a stale row without a lock stamp still goes");
+      assert.equal(cleared.keptForPeersCount, 1, "and the kept row is reported");
+      assert.deepEqual(jobIdsOnDisk(disk), ["a"]);
+      const restored = await other.store.readLiveSessionJobs();
+      assert.equal(restored.jobs.length, 1, "a restore still shows the row");
+      assert.equal(diskRowOwnerId(disk, "jobs", "a"), idle.ownerId, "without taking it over");
+
+      idle.close();
+      locks.query = query;
+      await other.store.readLiveSessionJobs();
+      assert.equal(diskRowOwnerId(disk, "jobs", "a"), other.ownerId, "once answered, a closed tab's row is adopted");
+      assert.equal((await other.store.clearLiveSessionStore()).count, 1);
+    },
+  );
+}
+
+async function testDuplicatedTabCannotAdoptThenClearTheOriginalsRows() {
+  await withFakeBrowser([], async ({ disk, openTab }) => {
+    const sessionStorageMock = makeFakeSessionStorage();
+    const original = await openTab("dup-original", sessionStorageMock);
+    await original.store.writeLiveSessionJobs([validStoredJob("a")]);
+    const duplicate = await openTab("dup-copy", sessionStorageMock);
+    const restored = await duplicate.store.readLiveSessionJobs();
+    assert.equal(restored.jobs.length, 1, "the duplicate still shows the results");
+    assert.equal(diskRowOwnerId(disk, "jobs", "a"), original.ownerId, "but does not take them over");
+    const cleared = await duplicate.store.clearLiveSessionStore();
+    assert.equal(cleared.keptForPeersCount, 1);
+    assert.deepEqual(jobIdsOnDisk(disk), ["a"]);
+
+    original.close();
+    const reloaded = await openTab("dup-reload", sessionStorageMock);
+    await reloaded.store.readLiveSessionJobs();
+    assert.equal(diskRowOwnerId(disk, "jobs", "a"), reloaded.ownerId, "a reload adopts at once");
+  });
+}
+
+async function testPageInBackForwardCacheKeepsItsRowsForTheStaleWindow() {
+  await withFakeBrowser([], async ({ disk, locks, openTab }) => {
+    const parked = await openTab("bf-parked");
+    await parked.store.writeLiveSessionJobs([validStoredJob("a")]);
+    await parked.fire("pagehide", true);
+    assert.equal(locks.held.has(OWNER_LOCK_PREFIX + parked.ownerId), false, "the lock is given up");
+
+    const other = await openTab("bf-other");
+    const kept = await other.store.clearLiveSessionStore();
+    assert.equal(kept.keptForPeersCount, 1);
+
+    await parked.fire("pageshow", true);
+    assert.equal(locks.held.has(OWNER_LOCK_PREFIX + parked.ownerId), true, "and taken again on return");
+    diskRow(disk, "jobs", "a").heartbeatMs = 0;
+    assert.equal((await other.store.clearLiveSessionStore()).keptForPeersCount, 1);
+
+    await parked.fire("pagehide", true);
+    const later = await other.store.clearLiveSessionStore({ now: Date.now() + 3 * 60_000 });
+    assert.equal(later.count, 1, "a page that never comes back does not hold its rows forever");
+  });
+}
+
+async function testClosingAPageLeavesNoBackForwardMarker() {
+  await withFakeBrowser([], async ({ storage, openTab }) => {
+    const tab = await openTab("close-marker");
+    await tab.fire("pagehide", false);
+    assert.equal(storage.length, 0);
+  });
+}
+
+async function testRowsNotVouchedForByALockUseTheHeartbeat() {
+  const now = Date.now();
+  await withFakeBrowser(
+    [
+      storedRow("old-release-fresh", "tab-old", now),
+      storedRow("old-release-stale", "tab-old", now - 10 * 60_000),
+      // An older release adopted this row and kept the previous owner's field.
+      { ...storedRow("readopted", "tab-old", now), ownerLock: "tab-gone" },
+      // Stamped by a page that opened after the lock query was answered.
+      { ...storedRow("just-opened", "tab-new", now + 60_000), ownerLock: "tab-new" },
+    ],
+    async ({ disk, openTab }) => {
+      const tab = await openTab("heartbeat");
+      const cleared = await tab.store.clearLiveSessionStore();
+      assert.equal(cleared.count, 1);
+      assert.deepEqual(jobIdsOnDisk(disk), ["just-opened", "old-release-fresh", "readopted"]);
+    },
+  );
+}
+
+async function testQuarantinedRowIsClearedByTheTabThatSetItAside() {
+  await withFakeBrowser([], async ({ disk, openTab }) => {
+    // No lock manager: the case where only the owner stamp decides.
+    Object.defineProperty(globalThis, "navigator", { configurable: true, writable: true, value: {} });
+    const sessionStorageMock = makeFakeSessionStorage();
+    await withMockSessionStorage(sessionStorageMock, async () => {
+      const before = await freshStoreModule("quarantine-before");
+      await before.writeLiveSessionJobs([validStoredJob("bad")]);
+      diskRow(disk, "jobs", "bad").result = "damaged";
+      const after = await freshStoreModule("quarantine-after");
+      const restored = await after.readLiveSessionJobs();
+      assert.equal(restored.invalidRecordCount, 1);
+      const cleared = await after.clearLiveSessionStore();
+      assert.equal(cleared.status, "committed");
+    });
+    assert.equal(diskStore(disk, "quarantine").records.size, 0);
+  });
+}
+
+async function testRestoreKeepsTheOrderFilesWereAddedIn() {
+  const disk = ownershipDisk([]);
+  const createdAt = "2026-07-18T00:00:00.000Z";
+  // Ids are random in the app, so neither key order nor its reverse is the add order.
+  const added = ["m", "a", "z", "c"].map((id, addedIndex) =>
+    /** @type {AnalysisJob} */ (/** @type {unknown} */ ({
+      ...validStoredJob(id, createdAt),
+      addedIndex,
+    })),
+  );
+  await withMockIndexedDb(createMemoryIndexedDb(disk), async () => {
+    for (const index of [2, 0, 3, 1]) {
+      await storeModule.writeLiveSessionJobs([added[index]]);
+    }
+    const restored = await storeModule.readLiveSessionJobs();
+    assert.ok(restored.status === "committed");
+    assert.deepEqual(restored.jobs.map((job) => job.id), ["m", "a", "z", "c"]);
+  });
+}
+
+async function testRemovingARowAnotherTabOwnsIsReported() {
+  const { JobStore } = await import("../../src/analysis/job-store.ts");
+  const { subscribeLiveSessionPersistence } = await import("../../src/analysis/job-store-subscribers.ts");
+  const store = new JobStore();
+  /** @type {number[]} */
+  const kept = [];
+  const unsubscribe = subscribeLiveSessionPersistence(store, {
+    allowSaves: true,
+    controller: new LiveSessionController(
+      baseStore({
+        delete: async () => ({ operation: "delete", status: "committed", count: 1, keptForPeersCount: 2 }),
+      }),
+    ),
+    persistedResults: { current: new Map([["a", "t"], ["b", "t"], ["c", "t"]]) },
+    persistenceGeneration: { current: { generation: 0 } },
+    persistenceFailureEpoch: { current: 0 },
+    describeFailure: () => null,
+    setIssue: () => undefined,
+    onKeptForPeers: (count) => kept.push(count),
+    clearFailure: { current: null },
+    onRestoredReplaced: () => undefined,
+  });
+  await waitUntil(() => kept.length > 0, "the kept rows to be reported");
+  unsubscribe();
+  assert.deepEqual(kept, [2]);
+}
+
+/**
+ * The recovery subscriber on a real job store, with a controller whose saves and
+ * deletes settle only when the test says so.
+ */
+async function recoveryHarness() {
+  const { JobStore } = await import("../../src/analysis/job-store.ts");
+  const { subscribeLiveSessionPersistence } = await import("../../src/analysis/job-store-subscribers.ts");
+  /** @typedef {import("../../src/session/live-session-controller.ts").LiveSessionControllerResult} Result */
+  /** @typedef {{ kind: "write" | "delete", ids: string[], jobs: AnalysisJob[], generation: number, settle: (status?: "committed" | "failed" | "superseded") => Promise<void> }} Command */
+  const store = new JobStore();
+  /** @type {Command[]} */
+  const commands = [];
+  /** @type {(string | null)[]} */
+  const issues = [];
+  /** @type {number[]} */
+  const replaced = [];
+  /**
+   * @param {"write" | "delete"} kind
+   * @param {string[]} ids
+   * @param {{ generation: number }} token
+   * @param {AnalysisJob[]} [jobs]
+   */
+  const issue = (kind, ids, token, jobs = []) => {
+    /** @type {Deferred<Result>} */
+    const pending = deferred();
+    commands.push({
+      kind,
+      ids,
+      jobs,
+      generation: token.generation,
+      settle: async (status = "committed") => {
+        pending.resolve(/** @type {Result} */ (/** @type {unknown} */ ({ outcome: { operation: kind, status } })));
+        await new Promise((resolve) => setImmediate(resolve));
+      },
+    });
+    return pending.promise;
+  };
+  const cells = {
+    persistedResults: { current: /** @type {Map<string, string>} */ (new Map()) },
+    persistenceGeneration: { current: { generation: 0 } },
+    persistenceFailureEpoch: { current: 0 },
+    clearFailure: { current: /** @type {string | null} */ (null) },
+  };
+  /** @type {InstanceType<typeof LiveSessionController>} */
+  const fakeController = idbDouble({
+    write: (/** @type {AnalysisJob[]} */ jobs, /** @type {{ generation: number }} */ token) =>
+      issue("write", jobs.map((job) => job.id), token, jobs),
+    delete: (/** @type {string[]} */ ids, /** @type {{ generation: number }} */ token) =>
+      issue("delete", ids, token),
+  });
+  return {
+    commands,
+    cells,
+    issues,
+    replaced,
+    store,
+    /** @param {string} id */
+    finish: (id) => store.set((jobs) => [...jobs, completedJob(id)]),
+    /** @param {string} id */
+    remove: (id) => store.set((jobs) => jobs.filter((job) => job.id !== id)),
+    log: () => commands.map(({ kind, ids }) => `${kind} ${ids.join()}`),
+    subscribe: ({ allowSaves = true, controller = fakeController } = {}) =>
+      subscribeLiveSessionPersistence(store, {
+        ...cells,
+        allowSaves,
+        controller,
+        describeFailure: (result) => (result.outcome.status === "failed" ? "not saved" : null),
+        setIssue: (message) => issues.push(message),
+        onKeptForPeers: () => undefined,
+        onRestoredReplaced: (count) => replaced.push(count),
+      }),
+  };
+}
+
+/**
+ * One file as two rows see it: the restored one and, with `added`, the one that
+ * was added again.
+ * @param {string} id
+ * @param {{ job?: Partial<AnalysisJob>, metadata?: object, metrics?: object }} [changes]
+ * @returns {AnalysisJob}
+ */
+function measuredJob(id, { job = {}, metadata = {}, metrics = {} } = {}) {
+  const base = makeAnalysisResult();
+  return makeAnalysisJob({
+    id,
+    fileName: "mix.wav",
+    status: "complete",
+    result: {
+      ...base,
+      analyzedAt: `analyzed ${id}`,
+      metadata: { ...base.metadata, ...metadata },
+      metrics: { ...base.metrics, ...metrics },
+    },
+    ...job,
+  });
+}
+
+/**
+ * @param {string} id
+ * @param {Parameters<typeof measuredJob>[1]} [changes]
+ */
+function restoredJob(id, changes = {}) {
+  return measuredJob(id, {
+    ...changes,
+    job: { restored: true, createdAt: "2025-12-31T00:00:00.000Z", addedIndex: 2, ...changes.job },
+  });
+}
+
+/**
+ * @param {AnalysisJob[]} restored
+ * @param {AnalysisJob[]} added
+ */
+async function replacements(restored, added) {
+  const { planRestoredReplacements } = await import("../../src/audio/session-reconciliation.ts");
+  const plan = planRestoredReplacements([...added, ...restored], added);
+  return [...plan].map(([addedId, row]) => `${addedId} for ${row.id}`);
+}
+
+async function testAnAddedFileTakesOnlyTheRowThatMeasuresTheSame() {
+  assert.deepEqual(await replacements([restoredJob("old")], [measuredJob("new")]), ["new for old"]);
+  assert.deepEqual(
+    await replacements([restoredJob("old")], [measuredJob("new", { metrics: { integratedLufs: -14.001, truePeakDbtp: -2.001 } })]),
+    ["new for old"],
+    "a difference that no reading shows does not count",
+  );
+
+  /** @type {Record<string, Parameters<typeof measuredJob>[1]>} */
+  const differences = {
+    "file name": { job: { fileName: "Mix.wav" } },
+    duration: { metadata: { durationSeconds: 30.5 } },
+    "sample rate": { metadata: { sampleRate: 44_100 } },
+    "channel count": { metadata: { channelCount: 1 } },
+    "integrated loudness": { metrics: { integratedLufs: -14.01 } },
+    "valid integrated loudness": { metrics: { integratedValid: false } },
+    "true peak": { metrics: { truePeakDbtp: -2.01 } },
+    "sample peak": { metrics: { samplePeakDbfs: -2.01 } },
+    LRA: { metrics: { loudnessRange: 4.01 } },
+    "LRA stability": { metrics: { loudnessRangeUnstable: true } },
+  };
+  for (const [name, change] of Object.entries(differences)) {
+    assert.deepEqual(await replacements([restoredJob("old")], [measuredJob("new", change)]), [], `another ${name}`);
+  }
+}
+
+async function testRowsThatNeverGiveWayOrTakeAPlace() {
+  /** @type {AnalysisProvenance} */
+  const unverified = { kind: "unverified-import" };
+  /** @type {Record<string, [AnalysisJob, AnalysisJob]>} */
+  const pairs = {
+    "an unverified restored row": [restoredJob("old", { job: { provenance: unverified } }), measuredJob("new")],
+    "a restored import": [restoredJob("old", { job: { imported: true } }), measuredJob("new")],
+    "a row another tab owns": [restoredJob("old", { job: { ownedByOtherTab: true } }), measuredJob("new")],
+    "a row analyzed here": [measuredJob("old"), measuredJob("new")],
+    "an imported result": [restoredJob("old"), measuredJob("new", { job: { imported: true } })],
+    "another restored row": [restoredJob("old"), restoredJob("new")],
+    "a file without a result": [restoredJob("old"), measuredJob("new", { job: { result: undefined } })],
+    "a file that already took a place": [restoredJob("old"), measuredJob("new", { job: { replacedJobId: "older" } })],
+  };
+  for (const [name, [row, file]] of Object.entries(pairs)) {
+    assert.deepEqual(await replacements([row], [file]), [], name);
+  }
+}
+
+async function testOneAddedFileReplacesOneRestoredRow() {
+  const [oldOne, oldTwo] = [restoredJob("old-1"), restoredJob("old-2")];
+  const [newOne, newTwo] = [measuredJob("new-1"), measuredJob("new-2")];
+  assert.deepEqual(await replacements([oldOne, oldTwo], [newOne]), ["new-1 for old-1"]);
+  assert.deepEqual(await replacements([oldOne], [newOne, newTwo]), ["new-1 for old-1"]);
+  assert.deepEqual(await replacements([oldOne, oldTwo], [newOne, newTwo]), ["new-1 for old-1", "new-2 for old-2"]);
+}
+
+/** Restored rows in the store and marked as saved, as a restore leaves them. */
+async function restoredHarness() {
+  const harness = await recoveryHarness();
+  const names = ["a.wav", "b.wav", "c.wav"];
+  const rows = names.map((fileName) => restoredJob(`old ${fileName}`, { job: { fileName } }));
+  rows.forEach((row) => harness.cells.persistedResults.current.set(row.id, row.result?.analyzedAt ?? ""));
+  harness.store.set(rows);
+  return {
+    ...harness,
+    ids: () => harness.store.getSnapshot().map((job) => job.id),
+    /** @param {string} fileName */
+    add: (fileName) => harness.store.set((jobs) => [measuredJob(`new ${fileName}`, { job: { fileName, addedIndex: 0 } }), ...jobs]),
+  };
+}
+
+async function testTheRestoredCopyIsDeletedOnlyAfterTheNewResultIsStored() {
+  const { add, commands, ids, log, replaced, store, subscribe } = await restoredHarness();
+  subscribe();
+  add("b.wav");
+  assert.deepEqual(log(), ["write new b.wav"]);
+  assert.deepEqual(ids(), ["new b.wav", "old a.wav", "old b.wav", "old c.wav"], "both rows until the save commits");
+  assert.equal(commands[0].jobs[0].createdAt, "2025-12-31T00:00:00.000Z", "a reload keeps the row's place in the list");
+  assert.equal(commands[0].jobs[0].addedIndex, 2);
+
+  await commands[0].settle();
+  assert.deepEqual(log(), ["write new b.wav", "delete old b.wav"]);
+  assert.deepEqual(ids(), ["old a.wav", "new b.wav", "old c.wav"], "in the restored row's place");
+  const [, row] = store.getSnapshot();
+  assert.equal(row.restored, undefined);
+  assert.equal(row.result?.analyzedAt, "analyzed new b.wav", "with its own result");
+  assert.equal(row.replacedJobId, "old b.wav");
+  assert.deepEqual(replaced, [1]);
+}
+
+async function testAFailedSaveLeavesTheRestoredCopy() {
+  const { add, commands, finish, ids, log, replaced, subscribe } = await restoredHarness();
+  subscribe();
+  add("a.wav");
+  await commands[0].settle("failed");
+  assert.deepEqual(log(), ["write new a.wav"], "nothing is deleted");
+  assert.deepEqual(ids(), ["new a.wav", "old a.wav", "old b.wav", "old c.wav"]);
+  assert.deepEqual(replaced, []);
+
+  finish("other");
+  await commands[1].settle("superseded");
+  assert.equal(log().length, 2, "a save that was given up deletes nothing either");
+
+  const paused = await restoredHarness();
+  paused.subscribe({ allowSaves: false });
+  paused.add("a.wav");
+  assert.deepEqual(paused.log(), []);
+  assert.equal(paused.ids().length, 4, "without saves nothing is replaced");
+}
+
+async function testARowThatChangedDuringTheSaveIsLeftAlone() {
+  const { add, commands, ids, log, remove, replaced, subscribe } = await restoredHarness();
+  subscribe();
+  add("a.wav");
+  remove("new a.wav");
+  await commands[0].settle();
+  assert.deepEqual(log(), ["write new a.wav", "delete new a.wav"], "the restored row outlives a new row that was removed");
+  assert.deepEqual(ids(), ["old a.wav", "old b.wav", "old c.wav"]);
+
+  add("b.wav");
+  remove("old b.wav");
+  await commands.at(-2)?.settle();
+  assert.deepEqual(ids(), ["new b.wav", "old a.wav", "old c.wav"]);
+  assert.deepEqual(replaced, []);
+
+  const again = await restoredHarness();
+  again.subscribe();
+  again.add("a.wav");
+  again.store.set((jobs) => jobs.map((job) =>
+    job.id === "new a.wav" && job.result ? { ...job, result: { ...job.result, analyzedAt: "analyzed later" } } : job,
+  ));
+  await again.commands[0].settle();
+  assert.deepEqual(again.log(), ["write new a.wav", "write new a.wav"], "the result that counts is not stored yet");
+  await again.commands[1].settle();
+  assert.equal(again.log().at(-1), "delete old a.wav");
+}
+
+async function testReplacedRowsAreReportedOncePerBatch() {
+  const { add, commands, replaced, store, subscribe } = await restoredHarness();
+  subscribe();
+  store.set((jobs) => [makeAnalysisJob({ id: "running", status: "decoding" }), ...jobs]);
+  add("a.wav");
+  add("b.wav");
+  await commands[0].settle();
+  await commands.filter(({ kind }) => kind === "write")[1].settle();
+  assert.deepEqual(replaced, [], "not while a file is still running");
+  store.set((jobs) => jobs.map((job) => (job.id === "running" ? { ...job, status: "failed" } : job)));
+  assert.deepEqual(replaced, [2]);
+  add("c.wav");
+  await commands.filter(({ kind }) => kind === "write")[2].settle();
+  assert.deepEqual(replaced, [2, 1], "the next batch counts from zero");
+}
+
+async function testRestoreMarksRowsAnotherTabOwns() {
+  const disk = ownershipDisk([storedRow("theirs", "tab-A", OWNERSHIP_CLOCK), storedRow("ours", "tab-B", OWNERSHIP_CLOCK)]);
+  await withMockIndexedDb(createMemoryIndexedDb(disk), async () => {
+    const outcome = await storeModule.readLiveSessionJobs({
+      ownerId: "tab-B", now: OWNERSHIP_CLOCK + 1000, staleAfterMs: STALE_WINDOW_MS,
+    });
+    assert.ok("jobs" in outcome);
+    assert.deepEqual(
+      Object.fromEntries(outcome.jobs.map((job) => [job.id, job.ownedByOtherTab])),
+      { theirs: true, ours: undefined },
+    );
+  });
+}
+
+async function testAFailedClearKeepsItsWarningThroughLaterSaves() {
+  const { cells, commands, finish, issues, remove, subscribe } = await recoveryHarness();
+  subscribe();
+  // What clearSession leaves behind when its delete fails.
+  cells.clearFailure.current = "old results may come back";
+  finish("a");
+  await commands[0].settle();
+  assert.equal(issues.at(-1), "old results may come back");
+  remove("a");
+  await commands[1].settle();
+  assert.equal(issues.at(-1), "old results may come back");
+
+  finish("b");
+  await commands[2].settle("failed");
+  assert.equal(issues.at(-1), "not saved", "a newer problem shows first");
+  finish("c");
+  await commands[3].settle();
+  assert.equal(issues.at(-1), "old results may come back", "and the older one is still true after it");
+
+  cells.clearFailure.current = null; // a clear that went through
+  finish("d");
+  await commands[4].settle();
+  assert.equal(issues.at(-1), null);
+}
+
+async function testFinishesDuringASaveBecomeOneFollowingWrite() {
+  const { commands, finish, log, subscribe } = await recoveryHarness();
+  subscribe();
+  finish("first");
+  const during = Array.from({ length: 300 }, (_, index) => `during-${index}`);
+  during.forEach(finish);
+  assert.deepEqual(log(), ["write first"], "nothing else is saved while a save is in flight");
+
+  await commands[0].settle();
+  assert.deepEqual(log(), ["write first", `write ${during.join()}`]);
+  finish("last");
+  await commands[1].settle();
+  await commands[2].settle();
+  assert.deepEqual(log().slice(2), ["write last"], "each result is written once");
+}
+
+async function testRemovalAroundASave() {
+  const { commands, finish, log, remove, subscribe } = await recoveryHarness();
+  subscribe();
+  finish("a");
+  finish("b");
+  finish("c");
+  remove("b");
+  assert.deepEqual(log(), ["write a"], "a result that was never handed over needs no delete");
+  remove("a");
+  assert.deepEqual(log(), ["write a", "delete a"], "a delete does not wait for the save");
+
+  await commands[0].settle();
+  assert.deepEqual(log(), ["write a", "delete a", "write c"]);
+  await commands[2].settle();
+  remove("c");
+  assert.deepEqual(log().slice(3), ["delete c"]);
+}
+
+async function testRemovalWinsOverARetryingBatch() {
+  const { finish, remove, store, subscribe } = await recoveryHarness();
+  /** @type {Set<string>} */
+  const disk = new Set();
+  /** @type {Deferred<void>} */
+  const retryWait = deferred();
+  /** @type {string[][]} */
+  const attempts = [];
+  subscribe({
+    controller: new LiveSessionController(
+      baseStore({
+        write: async (jobs) => {
+          attempts.push(jobs.map((job) => job.id));
+          if (attempts.length === 2) return failed("write");
+          jobs.forEach((job) => disk.add(job.id));
+          return committed("write", jobs.length);
+        },
+        delete: async (ids) => {
+          ids.forEach((id) => disk.delete(id));
+          return committed("delete", ids.length);
+        },
+      }),
+      { wait: () => retryWait.promise },
+    ),
+  });
+  finish("first");
+  ["a", "b", "c"].forEach(finish);
+  await waitUntil(() => attempts.length === 2, "the batch to fail once");
+  remove("b");
+  retryWait.resolve();
+  await waitUntil(() => disk.size === 3, "the retry to commit");
+  assert.deepEqual(attempts, [["first"], ["a", "b", "c"], ["a", "c"]]);
+  assert.deepEqual([...disk], store.getSnapshot().map((job) => job.id));
+}
+
+async function testClearDuringASaveKeepsOldResultsOut() {
+  const { cells, commands, finish, log, store, subscribe } = await recoveryHarness();
+  subscribe();
+  finish("old-saving");
+  finish("old-waiting");
+  // What clearSession does, in its order.
+  cells.persistenceGeneration.current = { generation: 1 };
+  cells.persistedResults.current.clear();
+  store.set([]);
+  finish("new");
+
+  await commands[0].settle("superseded");
+  assert.deepEqual(log(), ["write old-saving", "write new"]);
+  assert.equal(commands[1].generation, 1, "the save carries the generation of the rows it saves");
+}
+
+async function testFailedSaveIsRetriedOnlyAfterAChange() {
+  const { commands, finish, issues, log, subscribe } = await recoveryHarness();
+  subscribe();
+  finish("a");
+  await commands[0].settle("failed");
+  assert.deepEqual(log(), ["write a"], "a failing database is not retried in a loop");
+  assert.equal(issues.at(-1), "not saved");
+
+  finish("b");
+  finish("c");
+  await commands[1].settle("failed");
+  assert.deepEqual(log(), ["write a", "write a,b", "write a,b,c"]);
+  assert.equal(issues.at(-1), "not saved");
+  await commands[2].settle("failed");
+  assert.equal(commands.length, 3, "nothing changed during the last attempt");
+  assert.equal(issues.at(-1), "not saved", "unsaved results are never left without the warning");
+
+  finish("d");
+  await commands[3].settle();
+  assert.deepEqual(log().slice(3), ["write a,b,c,d"]);
+  assert.equal(issues.at(-1), null);
+}
+
+async function testResubscribingDuringASaveHandsOverTheRest() {
+  const { commands, finish, log, subscribe } = await recoveryHarness();
+  const unsubscribe = subscribe();
+  finish("a");
+  finish("b");
+  unsubscribe();
+  assert.deepEqual(log(), ["write a", "write b"], "a page that goes away hands over what is waiting");
+  const unsubscribePaused = subscribe({ allowSaves: false });
+  finish("c");
+  await commands[0].settle();
+  await commands[1].settle();
+  assert.equal(commands.length, 2, "neither the ended nor the paused subscription saves");
+  unsubscribePaused();
+  assert.equal(commands.length, 2, "saves that are off stay off at the end");
+
+  const unsubscribeSecond = subscribe();
+  unsubscribeSecond();
+  subscribe();
+  assert.deepEqual(log().slice(2), ["write c"], "a save in flight is not repeated");
+  finish("d");
+  await commands[2].settle();
+  assert.deepEqual(log().slice(3), ["write d"]);
+}
+
+async function testInterruptedCountIgnoresFilesAnotherOpenTabIsRunning() {
+  const { readInterruptedAnalysisCount } = await import("../../src/session/pending-analysis-count.ts");
+  await withFakeBrowser([], async ({ locks, storage }) => {
+    const key = "truepeak-pending-analysis-count-v1";
+    /**
+     * @param {string} ownerId
+     * @param {number} count
+     */
+    const entry = (ownerId, count) =>
+      storage.setItem(
+        `${key}:${ownerId}`,
+        JSON.stringify({ count, ownerId, ownerLock: ownerId, heartbeatMs: Date.now() - 1000 }),
+      );
+    entry("tab-running", 170);
+    entry("tab-closed", 4);
+    storage.setItem(key, "3"); // written by the previous release
+    locks.held.set(`${OWNER_LOCK_PREFIX}tab-running`, true);
+
+    const interrupted = await readInterruptedAnalysisCount({ ownerId: "tab-new" });
+    assert.equal(interrupted.count, 7);
+    interrupted.forget();
+    assert.equal((await readInterruptedAnalysisCount({ ownerId: "tab-new" })).count, 0);
+
+    locks.held.clear();
+    const afterCrash = await readInterruptedAnalysisCount({ ownerId: "tab-new" });
+    assert.equal(afterCrash.count, 170, "the running tab's entry survives until that tab is gone");
+  });
+}
+
 const tests = [
+  testClosedTabRowsAreClearedDespiteAFreshHeartbeat,
+  testClosedTabRowsAreAdoptedOnRestore,
+  testOpenTabRowsAreKeptAndReportedHoweverOldTheirHeartbeat,
+  testIdleTabThatHoldsItsLockWritesNothing,
+  testTabWithoutALockKeepsRefreshing,
+  testRowsStampedBeforeTheLockWasGrantedAreStampedAgain,
+  testHeartbeatResumesWithoutTheLockAndStopsWithIt,
+  testUnansweredLockQueryKeepsLockStampedRows,
+  testDuplicatedTabCannotAdoptThenClearTheOriginalsRows,
+  testPageInBackForwardCacheKeepsItsRowsForTheStaleWindow,
+  testClosingAPageLeavesNoBackForwardMarker,
+  testRowsNotVouchedForByALockUseTheHeartbeat,
+  testQuarantinedRowIsClearedByTheTabThatSetItAside,
+  testRestoreKeepsTheOrderFilesWereAddedIn,
+  testRemovingARowAnotherTabOwnsIsReported,
+  testFinishesDuringASaveBecomeOneFollowingWrite,
+  testRemovalAroundASave,
+  testRemovalWinsOverARetryingBatch,
+  testClearDuringASaveKeepsOldResultsOut,
+  testFailedSaveIsRetriedOnlyAfterAChange,
+  testResubscribingDuringASaveHandsOverTheRest,
+  testInterruptedCountIgnoresFilesAnotherOpenTabIsRunning,
+  testAnAddedFileTakesOnlyTheRowThatMeasuresTheSame,
+  testRowsThatNeverGiveWayOrTakeAPlace,
+  testOneAddedFileReplacesOneRestoredRow,
+  testTheRestoredCopyIsDeletedOnlyAfterTheNewResultIsStored,
+  testAFailedSaveLeavesTheRestoredCopy,
+  testARowThatChangedDuringTheSaveIsLeftAlone,
+  testReplacedRowsAreReportedOncePerBatch,
+  testRestoreMarksRowsAnotherTabOwns,
+  testAFailedClearKeepsItsWarningThroughLaterSaves,
   testStoreDistinguishesUnavailableAndEmpty,
   testBlockedOpenClosesALateSuccessfulConnection,
   testOwnedConnectionClosesOnVersionChange,

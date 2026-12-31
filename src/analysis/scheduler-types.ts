@@ -20,7 +20,6 @@ export type KnownSourceMetadata = DecodeProbeMetadata & {
 };
 
 export interface DecodeReservation {
-  readonly plannedPeakBytes: number;
   peakBytes: number;
   exclusive: boolean;
   released: boolean;
@@ -138,10 +137,10 @@ export interface RunAnalysisJobContext {
     mimeType: string,
     knownFootprint: boolean,
     trustedNative: boolean,
+    sourceMetadata: DecodeProbeMetadata | null,
   ) => boolean;
   normalizeDecodeFailure: (
     message: string,
-    preference: DecodePreference,
     failureCode: import("@/audio/decode-budget").DecodeFailureCode | undefined,
     budget: DecodeBudget,
   ) => string;
@@ -175,5 +174,6 @@ export interface AnalysisSchedulerContext {
     mimeType: string,
     knownFootprint: boolean,
     trustedNative: boolean,
+    sourceMetadata: DecodeProbeMetadata | null,
   ) => boolean;
 }

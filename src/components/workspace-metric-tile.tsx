@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { cn } from "@/lib/utils";
 
 export function WorkspaceMetricTile({
@@ -7,7 +8,7 @@ export function WorkspaceMetricTile({
   accent = false,
 }: {
   label: string;
-  value: string;
+  value: ReactNode;
   hint?: string;
   accent?: boolean;
 }) {

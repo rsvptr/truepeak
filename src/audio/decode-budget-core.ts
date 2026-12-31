@@ -117,6 +117,54 @@ function formatBudgetDuration(seconds: number) {
   return `${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
 }
 
+/** Leads every incomplete-file message. compliance.ts recognizes one by it. */
+export const INCOMPLETE_AUDIO_MESSAGE_PREFIX = "This file looks incomplete.";
+
+function formatClock(seconds: number, decimals: number) {
+  const scale = 10 ** decimals;
+  const total = Math.round(seconds * scale) / scale;
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const rest = (total % 60).toFixed(decimals).padStart(decimals > 0 ? 3 + decimals : 2, "0");
+  return hours > 0
+    ? `${hours}:${String(minutes).padStart(2, "0")}:${rest}`
+    : `${minutes}:${rest}`;
+}
+
+/** Adds decimals only when whole seconds would print the same time twice. */
+export function describeIncompleteAudio(expectedSeconds: number, readSeconds: number) {
+  let decimals = 0;
+  while (
+    decimals < 3 &&
+    formatClock(expectedSeconds, decimals) === formatClock(readSeconds, decimals)
+  ) {
+    decimals += 1;
+  }
+  return `${INCOMPLETE_AUDIO_MESSAGE_PREFIX} It should last ${formatClock(expectedSeconds, decimals)}, but only ${formatClock(readSeconds, decimals)} could be read. Export or copy it again.`;
+}
+
+function statedDurationTolerance(sampleRate: number) {
+  return Math.max(0.25, 4096 / sampleRate);
+}
+
+/** Whether a decode ended well before the source's stated duration. */
+export function isDecodeCutShort(
+  expectedSeconds: number,
+  decodedSeconds: number,
+  sampleRate: number,
+) {
+  return decodedSeconds + statedDurationTolerance(sampleRate) < expectedSeconds;
+}
+
+/** Whether a decode ran well past the source's stated duration. */
+export function isDecodeTooLong(
+  expectedSeconds: number,
+  decodedSeconds: number,
+  sampleRate: number,
+) {
+  return decodedSeconds > expectedSeconds + statedDurationTolerance(sampleRate);
+}
+
 /** A plain device-limit sentence shared by refusal messages and UI guidance. */
 export function describeDeviceDecodeLimit(budget: DecodeBudget) {
   const stereo48KhzMinutes = Math.max(
@@ -152,19 +200,19 @@ export function decodeFailureSummary(
     case "time-limit-exceeded":
       return `Decoding took longer than the ${formatBudgetDuration(budget.maxDecodeMs / 1000)} safety limit. Try a shorter file or convert it to WAV or AIFF.`;
     case "truncated-output":
-      return "The compatibility decoder produced an incomplete audio file. Try Browser first or convert the source to WAV or AIFF.";
+      return "The decoder returned only part of this file. Convert it to WAV or AIFF, then try again.";
     case "invalid-metadata":
-      return "TruePeak could not verify this file's audio structure. Re-export or convert the file, then try again.";
+      return "TruePeak couldn't confirm this file's format details. Export it again or convert it, then try again.";
     case "metadata-unavailable":
-      return "The compatibility decoder could not inspect this file safely. Try Browser first or convert the source to WAV or AIFF.";
+      return "TruePeak couldn't read this file's format details. Convert it to WAV or AIFF, then try again.";
     case "decoder-busy":
-      return "This device does not have enough free analysis capacity right now. Wait for current files to finish or reduce parallel files, then retry.";
+      return "This device is too busy for this file right now. Wait for the other files to finish, then retry. To make this less likely, lower Parallel files in Home > Advanced options.";
     case "decode-failed":
-      return "TruePeak could not decode this file. Try the other decoder route or convert the source to WAV or AIFF.";
+      return "TruePeak couldn't decode this file. Convert it to WAV or AIFF, then try again.";
   }
 }
 
-/** Best-effort classification for older saved errors that predate structured codes. */
+/** Best-effort classification for errors thrown without a structured code. */
 export function inferDecodeFailureCode(message: string): DecodeFailureCode | null {
   const lower = message.toLowerCase();
   if (lower.includes("cancel")) return "cancelled";
@@ -254,6 +302,11 @@ export interface DecodeProbeMetadata {
   frameCount: number;
   durationSeconds: number;
   codecName?: string;
+  /**
+   * How long the file itself says this audio plays. Editing tools can leave that
+   * stale, so a shorter decode warns and never fails.
+   */
+  statedDurationSeconds?: number;
 }
 
 export type ProbedDecodeFootprintPlan =

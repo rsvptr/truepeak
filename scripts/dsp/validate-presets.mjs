@@ -9,7 +9,7 @@
 import assert from "node:assert/strict";
 import { register } from "node:module";
 import test from "node:test";
-import { makeAudioMetadata, makeMetrics, makeTimeline } from "./lib/job-fixtures.mjs";
+import { makeAnalysisJob, makeAnalysisResult, makeAudioMetadata, makeMetrics, makeTimeline } from "./lib/job-fixtures.mjs";
 
 register("./alias-loader.mjs", import.meta.url);
 
@@ -19,13 +19,14 @@ register("./alias-loader.mjs", import.meta.url);
 /** @typedef {import("../../src/audio/presets.ts").TargetDraft} TargetDraft */
 
 const P = await import("../../src/audio/presets.ts");
-const { getComplianceSummary } = await import("../../src/audio/compliance.ts");
+const { complianceScreenName, complianceStateFromLabel, describeNextStep, getComplianceSummary } = await import("../../src/audio/compliance.ts");
 const {
   MEASUREMENT_PRECISION,
   formatLufs,
   formatPeakDbtp,
 } = await import("../../src/lib/format.ts");
 const { applyTargetToMetrics } = await import("../../src/audio/targeting.ts");
+const { reconcileSessionJobs } = await import("../../src/audio/session-reconciliation.ts");
 
 const {
   CUSTOM_PRESET_ID,
@@ -40,6 +41,7 @@ const {
   cancelDraft,
   createDefaultTargetState,
   describeGainPolicy,
+  describeTargetChange,
   draftStatusMessage,
   isDraftDirty,
   isDraftModified,
@@ -340,7 +342,7 @@ console.log("\n[B] UX-004 — active vs draft, Apply / Cancel, no silent fallbac
   check("invalid draft keeps active target valid", resolveActiveTarget(bad.committed).toleranceLufs === 0.5);
   check(
     "invalid draft status names the active target",
-    draftStatusMessage(bad) === "Draft has errors; Broadcast EBU R128 remains active.",
+    draftStatusMessage(bad) === "Broadcast EBU R128 stays active until this is fixed.",
     draftStatusMessage(bad) ?? "null",
   );
   check("Apply on an invalid draft is a no-op", resolveActiveTarget(applyDraft(bad).committed).toleranceLufs === 0.5);
@@ -445,13 +447,13 @@ console.log("\n[F] UX-003 — gain-policy labels + consequence copy");
   check(
     "protect consequence interpolates values",
     describeGainPolicy("protect-true-peak", { loudnessTargetLufs: -14, truePeakCeilingDbtp: -1 }) ===
-      "Caps suggested gain at -1 dBTP. Loudness may remain below -14 LUFS.",
+      "Suggested gain stops where true peak would reach -1 dBTP. The file may stay quieter than -14 LUFS.",
     describeGainPolicy("protect-true-peak", { loudnessTargetLufs: -14, truePeakCeilingDbtp: -1 }),
   );
   check(
     "loudness consequence interpolates values",
     describeGainPolicy("loudness-first", { loudnessTargetLufs: -11, truePeakCeilingDbtp: -1 }) ===
-      "Applies the full gain needed for -11 LUFS. Projected true peak may exceed -1 dBTP.",
+      "Suggested gain always reaches -11 LUFS, even if that pushes true peak over -1 dBTP.",
     describeGainPolicy("loudness-first", { loudnessTargetLufs: -11, truePeakCeilingDbtp: -1 }),
   );
   check(
@@ -500,4 +502,169 @@ console.log("\n[G] persistence round-trips the committed target");
     customPolicy: "protect-true-peak",
   });
   check("out-of-range stored tolerance falls back to default", resolveActiveTarget(tampered.committed).id === DEFAULT_TARGET_PRESET.id);
+}
+
+// ---------------------------------------------------------------------------
+console.log("\n[H] the next step File details shows for each verdict");
+{
+  const streaming = presetById("streaming-standard");
+  const loud = presetById("spotify-loud");
+  /**
+   * @param {number} integratedLufs
+   * @param {number} truePeakDbtp
+   * @param {TargetPreset} target
+   * @param {Partial<LoudnessMetrics>} [overrides]
+   */
+  const nextStep = (integratedLufs, truePeakDbtp, target, overrides = {}) =>
+    describeNextStep(makeAnalysisResult({
+      analysisMode: "targeted",
+      target,
+      metrics: applyTargetToMetrics(makeMetrics({ integratedLufs, truePeakDbtp, ...overrides }), target),
+    }));
+  /**
+   * @param {string} name
+   * @param {string | null} actual
+   * @param {string | null} expected
+   */
+  const sentence = (name, actual, expected) => test(`next step: ${name}`, () => assert.equal(actual, expected));
+
+  sentence("on target", nextStep(-13.99, -1.52, streaming),
+    "No change needed. Loudness is within ±1 LU of target and true peak is under the limit.");
+  sentence("on target, peak exactly at the limit", nextStep(-14, -1, streaming),
+    "No change needed. Loudness is within ±1 LU of target and true peak is at the limit.");
+  sentence("on target, capped move is cosmetic", nextStep(-14.87, -1.35, streaming),
+    "No change needed. Loudness is within ±1 LU of target and true peak is under the limit.");
+  sentence("on target, but the suggested gain would break the limit", nextStep(-11.6, -2.3, loud),
+    "No change needed. Loudness is within ±1 LU of target and true peak is under the limit. Don't add the suggested +0.60 dB: it would push true peak to -1.70 dBTP, over the -2 dBTP limit.");
+  sentence("on target, a tight custom tolerance", nextStep(-14.04, -3, { ...streaming, toleranceLufs: 0.05 }),
+    "No change needed. Loudness is within ±0.05 LU of target and true peak is under the limit.");
+
+  sentence("needs gain", nextStep(-16.66, -6.69, streaming),
+    "Turn it up 2.66 dB to reach -14 LUFS. True peak would be -4.03 dBTP.");
+  sentence("too hot, peak under the limit", nextStep(-8.05, -1.4, streaming),
+    "Turn it down 5.95 dB to reach -14 LUFS.");
+  sentence("too hot, peak over the limit", nextStep(-8.05, 0.63, streaming),
+    "Turn it down 5.95 dB to reach -14 LUFS. True peak is over the -1 dBTP limit now and would drop to -5.32 dBTP.");
+
+  sentence("capped, lands in tolerance", nextStep(-15.97, -2.45, streaming),
+    "Turn it up 1.45 dB. That is within tolerance and keeps true peak at -1 dBTP.");
+  sentence("capped, still short", nextStep(-20.19, -1.64, streaming),
+    "Gain alone can't reach -14 LUFS. +0.64 dB is the most you can add before true peak passes -1 dBTP. Use a limiter, or choose a quieter target.");
+  sentence("capped at zero", nextStep(-20, -1, streaming),
+    "Gain alone can't reach -14 LUFS, because true peak is already at the -1 dBTP limit. Use a limiter, or choose a quieter target.");
+  sentence("capped at a move that rounds to zero", nextStep(-20, -1.004, streaming),
+    "Gain alone can't reach -14 LUFS, because true peak is already at the -1 dBTP limit. Use a limiter, or choose a quieter target.");
+  sentence("too quiet with the peak already over", nextStep(-20, 0, streaming),
+    "True peak is already over the -1 dBTP limit, so gain alone can't reach -14 LUFS. Turning it down 1.00 dB only fixes the peak. Use a limiter, or choose a quieter target.");
+  sentence("too hot, the peak needs more than the loudness does, still in tolerance",
+    nextStep(-13.5, -0.1, { ...streaming, toleranceLufs: 0.45 }),
+    "Turn it down 0.90 dB to bring true peak to the -1 dBTP limit. That also brings loudness within tolerance.");
+  sentence("too hot, the peak needs more than the loudness does, out of tolerance",
+    nextStep(-13.5, 1, { ...streaming, toleranceLufs: 0.2 }),
+    "Turn it down 2.00 dB to bring true peak to the -1 dBTP limit. That leaves loudness 1.50 LU below target. To keep more level, use a limiter instead.");
+
+  sentence("on target, peak over the limit", nextStep(-13.77, -0.25, streaming),
+    "Loudness is on target, but true peak is over the -1 dBTP limit. Turn it down 0.75 dB.");
+  sentence("on target, fixing the peak would leave tolerance", nextStep(-14.9, 0, streaming),
+    "Loudness is on target, but true peak is over the -1 dBTP limit. Turning it down 1.00 dB fixes that but leaves loudness 1.90 LU below target. Use a limiter instead.");
+  sentence("on target, peak over, loudness-first suggests more gain", nextStep(-11.4, -0.5, loud),
+    "Loudness is on target, but true peak is over the -2 dBTP limit. Don't add the suggested +0.40 dB: it would push true peak to -0.10 dBTP. Limit the peaks first.");
+  sentence("on target, peak over, loudness-first cut is not enough", nextStep(-10.7, -0.5, loud),
+    "Loudness is on target, but true peak is over the -2 dBTP limit. Use a limiter to bring it down.");
+
+  sentence("reach loudness target, projected peak over", nextStep(-20.19, -1.64, loud),
+    "Reaching -11 LUFS takes +9.19 dB, which would push true peak to 7.55 dBTP, over the -2 dBTP limit. Limit the peaks first.");
+  sentence("reach loudness target, turning down is not enough",
+    nextStep(-13.5, -0.1, { ...streaming, policy: "loudness-first", toleranceLufs: 0.2 }),
+    "Turn it down 0.50 dB to reach -14 LUFS. True peak would still be -0.60 dBTP, over the -1 dBTP limit, so limit the peaks too.");
+
+  const invalid = { integratedValid: false };
+  sentence("silence", nextStep(-70, -144, streaming, { ...invalid, integratedInvalidReason: "below-gate" }),
+    "This file is silent, so there is no loudness to compare. Check that the right track was exported.");
+  sentence("too short", nextStep(-70, -6, streaming, { ...invalid, integratedInvalidReason: "too-short" }),
+    "This file is too short to compare with a target. Loudness needs at least 0.4 seconds of audio.");
+  sentence("too short, peak over the limit", nextStep(-70, 0.2, streaming, { ...invalid, integratedInvalidReason: "too-short" }),
+    "This file is too short to compare with a target. Loudness needs at least 0.4 seconds of audio. True peak is over the -1 dBTP limit.");
+  sentence("below the gate", nextStep(-70, -80, streaming, { ...invalid, integratedInvalidReason: "below-gate" }),
+    "This file is too quiet to compare with a target: everything is below -70 LUFS. Check the level it was exported at.");
+  sentence("no valid loudness, no reason recorded", nextStep(-70, -6, streaming, invalid),
+    "This file has no valid loudness reading, so it can't be compared with a target.");
+  sentence("measure only", describeNextStep(makeAnalysisResult()), null);
+
+  // View-only rows are re-judged against the active target when they come in,
+  // so their sentence follows that target, not the one they were saved with.
+  const [restored, imported] = reconcileSessionJobs(
+    [{ restored: true }, { imported: true }].map((flags) => makeAnalysisJob({
+      ...flags,
+      status: "complete",
+      result: makeAnalysisResult({
+        target: loud,
+        metrics: applyTargetToMetrics(makeMetrics({ integratedLufs: -20.19, truePeakDbtp: -1.64 }), loud),
+      }),
+    })),
+    { analysisBlocked: false, analysisMode: "targeted", target: streaming },
+  );
+  for (const [name, job] of Object.entries({ restored, imported })) {
+    sentence(`${name} result follows the active target`, job.result ? describeNextStep(job.result) : null,
+      "Gain alone can't reach -14 LUFS. +0.64 dB is the most you can add before true peak passes -1 dBTP. Use a limiter, or choose a quieter target.");
+  }
+
+  test("a stored verdict label maps back to its verdict, an unknown one does not", () => {
+    assert.equal(complianceStateFromLabel("Too hot"), "above-target");
+    assert.equal(complianceStateFromLabel("Hot"), null);
+  });
+
+  test("two verdicts have a screen name that differs from the stored label", () => {
+    assert.deepEqual(
+      /** @type {const} */ (["on-target", "below-target", "above-target", "ceiling-limited"]).map(complianceScreenName),
+      ["On target", "Needs gain", "Too loud", "Peak problem"],
+    );
+    assert.equal(complianceStateFromLabel("Ceiling-limited"), "ceiling-limited");
+  });
+}
+
+// ---------------------------------------------------------------------------
+console.log("\n[I] the custom tolerance survives a look at a published preset");
+{
+  const custom = applyDraft(
+    updateDraft(selectPreset(createDefaultTargetState(), CUSTOM_PRESET_ID), {
+      customTargetLufs: "-9",
+      toleranceLufs: "0.3",
+    }),
+  );
+  test("choosing Custom again restores its own tolerance", () => {
+    const viewed = selectPreset(selectPreset(custom, "broadcast-ebu"), "streaming-standard");
+    assert.equal(resolveActiveTarget(viewed.committed).toleranceLufs, 1);
+    const back = selectPreset(viewed, CUSTOM_PRESET_ID);
+    assert.equal(back.draft.toleranceLufs, "0.3");
+    assert.equal(back.draft.customTargetLufs, "-9");
+    assert.equal(resolveActiveTarget(applyDraft(back).committed).toleranceLufs, 0.3);
+  });
+  test("it also survives a reload while a published preset is active", () => {
+    const stored = JSON.parse(JSON.stringify(serializeCommittedDraft(selectPreset(custom, "broadcast-ebu").committed)));
+    const reloaded = stateFromStoredSettings(stored);
+    assert.equal(resolveActiveTarget(reloaded.committed).toleranceLufs, 0.5);
+    assert.equal(selectPreset(reloaded, CUSTOM_PRESET_ID).draft.toleranceLufs, "0.3");
+  });
+  test("settings saved before the field existed still load", () => {
+    const old = {
+      selectedPresetId: "broadcast-ebu",
+      customTargetLufs: "-9",
+      customTruePeak: "-1",
+      targetTolerance: "0.5",
+      customPolicy: /** @type {const} */ ("protect-true-peak"),
+    };
+    const loaded = stateFromStoredSettings(old);
+    assert.equal(resolveActiveTarget(loaded.committed).id, "broadcast-ebu");
+    assert.equal(selectPreset(loaded, CUSTOM_PRESET_ID).draft.toleranceLufs, "0.5");
+    const oldCustom = stateFromStoredSettings({ ...old, selectedPresetId: CUSTOM_PRESET_ID, targetTolerance: "0.3" });
+    assert.equal(selectPreset(selectPreset(oldCustom, "broadcast-ebu"), CUSTOM_PRESET_ID).draft.toleranceLufs, "0.3");
+  });
+  test("the target change notice names the target and counts the results", () => {
+    const ebu = presetById("broadcast-ebu");
+    assert.equal(describeTargetChange(ebu, 14), "Now using Broadcast EBU R128. 14 results updated.");
+    assert.equal(describeTargetChange(ebu, 1), "Now using Broadcast EBU R128. 1 result updated.");
+    assert.equal(describeTargetChange(ebu, 0), "Now using Broadcast EBU R128.");
+    assert.equal(describeTargetChange(resolveActiveTarget(custom.committed), 2), "Now using your custom target. 2 results updated.");
+  });
 }

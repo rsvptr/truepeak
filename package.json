@@ -5,10 +5,6 @@
   "engines": {
     "node": ">=24"
   },
-  "overrides": {
-    "postcss": "^8.5.10",
-    "sharp": "^0.35.5"
-  },
   "scripts": {
     "prepare:ffmpeg": "node scripts/prepare-ffmpeg-assets.mjs",
     "postinstall": "npm run prepare:ffmpeg",
@@ -38,13 +34,12 @@
   "dependencies": {
     "@ffmpeg/core": "^0.12.9",
     "@ffmpeg/ffmpeg": "^0.12.15",
-    "@ffmpeg/util": "^0.12.2",
     "@vercel/analytics": "^2.0.1",
     "@vercel/speed-insights": "^2.0.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "lucide-react": "^1.46.0",
-    "next": "^16.3.8",
+    "next": "^16.5.3",
     "react": "^19.3.0",
     "react-dom": "^19.3.0",
     "tailwind-merge": "^3.7.0",
@@ -57,7 +52,7 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "eslint": "^9.39.5",
-    "eslint-config-next": "^16.3.8",
+    "eslint-config-next": "^16.5.3",
     "tailwindcss": "^4.3.2",
     "typescript": "^6.0.3"
   }

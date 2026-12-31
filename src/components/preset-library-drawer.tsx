@@ -29,19 +29,14 @@ const ERROR_FIELDS: Array<{ key: TargetFieldKey; name: string; label: string }> 
  *
  * The workbench owns the target state and passes a clean active-vs-draft
  * interface (UX-004): `activeTarget` is the committed target driving verdicts,
- * `draftTarget` is the live preview (null while invalid), and the draft flags
- * gate Apply / Cancel / Reset so an invalid draft never silently takes effect.
- *
- * `initialFocusError` lets the workbench force the open-at-first-error behavior
- * (UX-008), treating the open as an Apply attempt so the error is shown and
- * focused 80ms later. Without it, opening with a stale invalid draft stays
- * silent until a field is touched or Apply is attempted (UX-02).
+ * and the draft flags gate Apply / Cancel / Reset so an invalid draft never
+ * silently takes effect. Opening with a stale invalid draft stays silent until
+ * a field is touched or Apply is attempted (UX-02).
  */
 interface PresetLibraryDrawerProps {
   open: boolean;
   onClose: () => void;
   activeTarget: TargetPreset;
-  draftTarget: TargetPreset | null;
   fieldErrors?: TargetDraftErrors;
   draftStatusMessage: string | null;
   draftIsValid: boolean;
@@ -52,7 +47,9 @@ interface PresetLibraryDrawerProps {
   customTargetLufs: string;
   customTruePeak: string;
   policy: TargetPreset["policy"];
-  initialFocusError?: boolean;
+  /** Set once a new target has settled. The page's status region announces it,
+      so the drawer only shows it. */
+  targetNotice: { text: string } | null;
   onSelectPreset: (presetId: string) => void;
   onToleranceChange: (value: string) => void;
   onCustomTargetLufsChange: (value: string) => void;
@@ -77,7 +74,7 @@ export const PresetLibraryDrawer = memo(function PresetLibraryDrawer({
   customTargetLufs,
   customTruePeak,
   policy,
-  initialFocusError,
+  targetNotice,
   onSelectPreset,
   onToleranceChange,
   onCustomTargetLufsChange,
@@ -105,6 +102,13 @@ export const PresetLibraryDrawer = memo(function PresetLibraryDrawer({
   const pendingStepFocusRef = useRef<"list" | "detail" | null>(null);
   const detailHeadingRef = useRef<HTMLHeadingElement | null>(null);
 
+  // The drawer body, or the whole panel on a short screen, where the body stops
+  // scrolling on its own (see DrawerPanel).
+  const getScroller = () => {
+    const body = rootRef.current?.parentElement;
+    return body && getComputedStyle(body).overflowY === "visible" ? body.parentElement : body;
+  };
+
   // Live validation errors (resolveDraftTarget, unchanged) vs. what is actually
   // displayed/announced (UX-02): a field's error only counts as "displayed"
   // once it has been touched (blurred) or an Apply attempt has been made.
@@ -114,7 +118,7 @@ export const PresetLibraryDrawer = memo(function PresetLibraryDrawer({
   // Bumped on every invalid submit, so a repeat attempt moves focus to the
   // first error again even though `applyAttempted` is already true.
   const [applyAttemptTick, setApplyAttemptTick] = useState(0);
-  // Polite confirmation after a successful Apply; cleared by the next edit.
+  // The last target change made here; cleared by the next edit.
   const [appliedMessage, setAppliedMessage] = useState<string | null>(null);
   const displayedErrors = ERROR_FIELDS.filter(
     (field) => fieldErrors?.[field.key] && (applyAttempted || touched[field.key]),
@@ -136,9 +140,6 @@ export const PresetLibraryDrawer = memo(function PresetLibraryDrawer({
       return;
     }
     onApply();
-    if (draftIsDirty) {
-      setAppliedMessage(`Applied ${applyLabel}.`);
-    }
   };
 
   // Reset touched/apply-attempt state whenever the drawer closes or the
@@ -150,41 +151,25 @@ export const PresetLibraryDrawer = memo(function PresetLibraryDrawer({
     setAppliedMessage(null);
   }, [open, selectedPresetId]);
 
-  // A new edit makes the "Applied" confirmation stale.
+  useEffect(() => {
+    setAppliedMessage(targetNotice?.text ?? null);
+  }, [targetNotice]);
+
+  // A new edit makes the confirmation stale.
   useEffect(() => {
     if (draftIsDirty) {
       setAppliedMessage(null);
     }
   }, [draftIsDirty]);
 
-  // `initialFocusError` is a one-shot, caller-driven "open at the first error"
-  // signal (UX-008) - kept in a ref so the open effect below can read its
-  // latest value while depending only on `open`.
-  const initialFocusErrorRef = useRef(false);
   useEffect(() => {
-    initialFocusErrorRef.current = Boolean(initialFocusError);
-  });
-
-  // Land on the detail step (and treat it as an Apply attempt) only when the
-  // caller explicitly asked to open at the first error. Merely opening with a
-  // stale invalid draft must stay silent until the user touches something
-  // (UX-02) - that used to also trigger this via `hasFieldErrors`.
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
-    listScrollTopRef.current = 0;
-    if (!initialFocusErrorRef.current) {
+    if (open) {
+      listScrollTopRef.current = 0;
       setMobileView("list");
-      return;
     }
-    setMobileView("detail");
-    setApplyAttempted(true);
   }, [open]);
 
-  // First-error focus, 80ms after any Apply attempt (UX-008) - whether that
-  // came from `initialFocusError` on open or a submit while invalid in this
-  // drawer. The delay clears DrawerPanel's own initial focus (it focuses
+  // First-error focus, 80ms after any Apply attempt (UX-008). The delay clears DrawerPanel's own initial focus (it focuses
   // Close on a 0ms timer) so the error wins.
   useEffect(() => {
     if (!applyAttempted) {
@@ -202,11 +187,41 @@ export const PresetLibraryDrawer = memo(function PresetLibraryDrawer({
 
   // Restore the preserved list scroll position when returning to it (mobile).
   useLayoutEffect(() => {
-    const scroller = rootRef.current?.parentElement;
+    const scroller = getScroller();
     if (mobileView === "list" && scroller) {
       scroller.scrollTop = listScrollTopRef.current;
     }
   }, [mobileView]);
+
+  // Each opening starts with the selected preset in view. Set by hand rather
+  // than with scrollIntoView, which would measure against the panel while it is
+  // still off screen, sliding in. The list step can commit after the opening
+  // itself, when the drawer was last closed on the detail step.
+  const revealedRef = useRef(false);
+  useLayoutEffect(() => {
+    if (!open) {
+      revealedRef.current = false;
+      return;
+    }
+    if (mobileView !== "list" || revealedRef.current) {
+      return;
+    }
+    const row = rootRef.current
+      ?.querySelector<HTMLElement>('input[name="preset-selection"]:checked')
+      ?.closest("label");
+    let scroller = row?.parentElement ?? null;
+    while (scroller && !/auto|scroll/.test(getComputedStyle(scroller).overflowY)) {
+      scroller = scroller.parentElement;
+    }
+    if (!row || !scroller) {
+      return;
+    }
+    revealedRef.current = true;
+    const rowBox = row.getBoundingClientRect();
+    const scrollerBox = scroller.getBoundingClientRect();
+    scroller.scrollTop +=
+      rowBox.top - scrollerBox.top - (scrollerBox.height - rowBox.height) / 2;
+  }, [open, mobileView]);
 
   // Move focus to a specific field on request (error-summary links), switching
   // to the detail step first on mobile so the field is actually visible.
@@ -229,18 +244,16 @@ export const PresetLibraryDrawer = memo(function PresetLibraryDrawer({
     if (!step) {
       return;
     }
-    // Only move focus when the step change actually hid the focused control.
-    const active = document.activeElement;
-    if (active instanceof HTMLElement && rootRef.current?.contains(active) && active.offsetParent !== null) {
+    const radio = rootRef.current?.querySelector<HTMLElement>(
+      `input[name="preset-selection"][value="${CSS.escape(selectedPresetId)}"]`,
+    );
+    // Only move focus when the step change actually hid the list. Safari does
+    // not focus a clicked radio, so the focused element cannot tell.
+    if (step === "detail" && radio && radio.offsetParent !== null) {
       pendingStepFocusRef.current = null;
       return;
     }
-    const target =
-      step === "detail"
-        ? detailHeadingRef.current
-        : rootRef.current?.querySelector<HTMLElement>(
-            `input[name="preset-selection"][value="${CSS.escape(selectedPresetId)}"]`,
-          );
+    const target = step === "detail" ? detailHeadingRef.current : radio;
     if (target && target.offsetParent !== null) {
       target.focus();
       pendingStepFocusRef.current = null;
@@ -255,7 +268,7 @@ export const PresetLibraryDrawer = memo(function PresetLibraryDrawer({
 
   const handleSelect = (presetId: string, viaPointer: boolean) => {
     // Preserve list scroll before the row navigates to detail on mobile.
-    listScrollTopRef.current = rootRef.current?.parentElement?.scrollTop ?? 0;
+    listScrollTopRef.current = getScroller()?.scrollTop ?? 0;
     onSelectPreset(presetId);
     // Only a pointer activation advances the step. Native radio arrow keys also
     // fire change, and advancing on those hid the pane holding the focused radio
@@ -273,7 +286,7 @@ export const PresetLibraryDrawer = memo(function PresetLibraryDrawer({
   };
 
   const showDetailStep = () => {
-    listScrollTopRef.current = rootRef.current?.parentElement?.scrollTop ?? 0;
+    listScrollTopRef.current = getScroller()?.scrollTop ?? 0;
     pendingStepFocusRef.current = "detail";
     setMobileView("detail");
     setFocusTick((tick) => tick + 1);
@@ -292,8 +305,8 @@ export const PresetLibraryDrawer = memo(function PresetLibraryDrawer({
   const previewNote =
     draftIsDirty && draftIsValid && !hasFieldErrors ? (
       <p className="rounded-2xl border border-[color:var(--accent)]/25 bg-[var(--surface-0)] px-4 py-3 text-sm text-[var(--muted)]">
-        Previewing unapplied changes. Apply to use them for this session. The active target stays{" "}
-        <span className="font-semibold text-[var(--ink)]">{activeTarget.label}</span>.
+        Not applied yet.{" "}
+        <span className="font-semibold text-[var(--ink)]">{activeTarget.label}</span> stays active until you apply.
       </p>
     ) : null;
 
@@ -301,8 +314,8 @@ export const PresetLibraryDrawer = memo(function PresetLibraryDrawer({
     <DrawerPanel
       open={open}
       onClose={onClose}
-      title="Loudness presets"
-      description="Compare published guidance, playback references, and TruePeak recommendations. Apply one to the current session."
+      title="Presets"
+      description="Choosing a preset applies it right away. Custom targets and tolerance changes wait until you apply them."
       mobileMode="full"
       desktopClassName="lg:w-[min(960px,96vw)]"
     >
@@ -373,7 +386,7 @@ export const PresetLibraryDrawer = memo(function PresetLibraryDrawer({
         ) : null}
 
         {/* Master / detail. Container-query driven, never viewport (UX-002). */}
-        <div className="mt-4 flex flex-1 flex-col @[44rem]:min-h-0 @[44rem]:basis-0 @[44rem]:flex-row @[44rem]:gap-5">
+        <div className="mt-4 flex flex-1 flex-col @[44rem]:min-h-0 @[44rem]:[@media(max-height:30rem)]:min-h-[16rem] @[44rem]:basis-0 @[44rem]:flex-row @[44rem]:gap-5">
           <PresetListPane
             selectedPresetId={selectedPresetId}
             onSelect={handleSelect}
@@ -426,20 +439,25 @@ export const PresetLibraryDrawer = memo(function PresetLibraryDrawer({
           </div>
         ) : null}
 
-        {/* Polite status region for the valid-but-unapplied preview (UX-004)
-            and the confirmation after a successful Apply. */}
+        {/* Polite status region for the valid-but-unapplied preview (UX-004). */}
         <div aria-live="polite" className="shrink-0">
           {previewNote ? <div className="mt-4">{previewNote}</div> : null}
-          {appliedMessage ? (
-            <p className="mt-4 text-sm text-[var(--muted)]">{appliedMessage}</p>
-          ) : null}
         </div>
 
         {/* Sticky action footer with safe-area padding (UX redesign). It only
             sticks when the drawer body scrolls (below 44rem, or a very short
-            drawer); there its own bottom padding stands in for the body's. */}
-        <div className="sticky bottom-0 mt-4 flex shrink-0 items-center gap-2 border-t border-[var(--line)] bg-[var(--surface-1)] pt-4 pb-[max(1rem,env(safe-area-inset-bottom))] @[30rem]:justify-end @[44rem]:pb-[max(0px,env(safe-area-inset-bottom))]">
-          {/* aria-disabled, not disabled: Cancel and Apply both make the draft
+            drawer); there its own bottom padding stands in for the body's, so
+            it sticks that far below the body's content edge. */}
+        <div className="sticky bottom-[calc(-1*max(1rem,env(safe-area-inset-bottom)))] mt-4 flex shrink-0 flex-wrap items-center gap-2 border-t border-[var(--line)] bg-[var(--surface-1)] pt-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:bottom-[calc(-1*max(1.25rem,env(safe-area-inset-bottom)))] [@media(max-height:30rem)]:static @[30rem]:justify-end @[44rem]:pb-[max(0px,env(safe-area-inset-bottom))]">
+          {appliedMessage ? (
+            <p
+              aria-hidden="true"
+              className="tp-fade-in w-full text-sm font-semibold text-[var(--ink)] @[44rem]:w-auto @[44rem]:min-w-0 @[44rem]:flex-1"
+            >
+              {appliedMessage}
+            </p>
+          ) : null}
+          {/* aria-disabled, not disabled: Discard and Apply both make the draft
               clean, and a native disabled button would drop keyboard focus to
               <body> mid-click. An invalid draft still submits, so the form's
               handler can show and focus the errors. */}
@@ -452,9 +470,9 @@ export const PresetLibraryDrawer = memo(function PresetLibraryDrawer({
               }
             }}
             aria-disabled={!draftIsDirty}
-            className="flex-1 @[30rem]:flex-none"
+            className="shrink-0"
           >
-            Cancel
+            Discard changes
           </Button>
           <Button
             type="submit"
@@ -468,7 +486,9 @@ export const PresetLibraryDrawer = memo(function PresetLibraryDrawer({
             className="h-auto min-h-11 min-w-0 flex-1 whitespace-normal py-2 text-balance @[30rem]:flex-none"
           >
             <Check className="h-4 w-4 shrink-0" aria-hidden="true" />
-            Apply {applyLabel}
+            <span>
+              Apply<span className="sr-only @[30rem]:not-sr-only"> {applyLabel}</span>
+            </span>
           </Button>
         </div>
       </div>

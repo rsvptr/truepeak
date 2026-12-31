@@ -2,7 +2,6 @@
 
 import {
   useCallback,
-  useDeferredValue,
   useEffect,
   useMemo,
   useRef,
@@ -10,7 +9,6 @@ import {
   useSyncExternalStore,
   type KeyboardEvent,
 } from "react";
-import dynamic from "next/dynamic";
 import {
   ArrowUpDown,
   AudioLines,
@@ -23,8 +21,10 @@ import {
   Search,
   Waves,
 } from "lucide-react";
+import { isTruePeakOverLimit } from "@/audio/compliance";
 import { AdvancedQueueRow } from "@/components/advanced-queue-row";
 import { HistoryPreferenceCard, RecentSessionsPanel } from "@/components/history-panels";
+import { MetricReading } from "@/components/metric-reading";
 import { WorkbenchEmptyState as EmptyState } from "@/components/workbench-empty-state";
 import { WorkspaceMetricTile as MetricTile } from "@/components/workspace-metric-tile";
 import { WorkspaceNotices } from "@/components/workspace-notices";
@@ -35,19 +35,22 @@ import {
   type WorkspaceCommandContextValue,
   type WorkspaceSessionContextValue,
 } from "@/components/workspace-contexts";
-import { useAnalysisSettings } from "@/hooks/use-analysis-settings";
+import { useAnalysisSettings, useTargetChangeNotice } from "@/hooks/use-analysis-settings";
 import { useCompletionAnnouncer } from "@/hooks/use-completion-announcer";
 import { useConfirmDialog } from "@/hooks/use-confirm-dialog";
 import { useConnectionSavingStatus } from "@/hooks/use-data-saver";
 import { useFileIntake } from "@/hooks/use-file-intake";
-import { useQueueView } from "@/hooks/use-queue-view";
+import { useDeferredView, useQueueView } from "@/hooks/use-queue-view";
 import { useTruePeakAnalyzer } from "@/hooks/use-truepeak-analyzer";
 import { useNormalizeWorkspaceRoute, useWorkspaceRoute } from "@/hooks/use-workspace-route";
 import {
   formatLufs,
   formatPeakDbtp,
 } from "@/lib/format";
+import { currentJobId } from "@/lib/session-selectors";
+import { FORCED_COLORS_PRESSED } from "@/lib/status-tone";
 import { THEME_COLOR } from "@/lib/theme-color";
+import { AUDIO_FILE_ACCEPT } from "@/lib/audio-intake";
 import { cn } from "@/lib/utils";
 import type {
   DecodePreference,
@@ -56,6 +59,12 @@ import { ConfirmDialog } from "@/components/confirm-dialog";
 import { DrawerPanel } from "@/components/drawer-panel";
 import { HomeStage } from "@/components/home-stage";
 import { InspectorPanel } from "@/components/inspector-panel";
+import {
+  CompareStudio,
+  PresetLibraryDrawer,
+  SessionInsightsPanel,
+  preloadLazyPanels,
+} from "@/components/lazy-panels";
 import { SimpleResultsTable } from "@/components/simple-results-table";
 import { StudioToolbar } from "@/components/studio-toolbar";
 import { TruePeakLogo } from "@/components/truepeak-logo";
@@ -83,8 +92,6 @@ import {
 import { WorkspaceSummaryRail } from "@/components/workspace-summary-rail";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-
-export { WorkspaceNotices };
 
 function applyDocumentTheme(theme: WorkspaceTheme) {
   document.documentElement.dataset.theme = theme;
@@ -130,40 +137,6 @@ function readLargeWorkspaceHydrationSnapshot() {
   return typeof window === "undefined" ? false : readLargeWorkspace();
 }
 
-// CompareStudio and SessionInsightsPanel only matter once the Compare/Insights
-// session tab is opened, and PresetLibraryDrawer only once the preset drawer
-// is opened, so keep all three out of the initial workbench chunk (NEXT-06).
-// The tab panels keep SSR (default); the drawer is closed by default and
-// renders nothing until then, so it can skip SSR entirely.
-const CompareStudio = dynamic(
-  () => import("@/components/compare-studio").then((module) => module.CompareStudio),
-  {
-    loading: () => (
-      <div
-        className="min-h-[420px] w-full animate-pulse rounded-[24px] border border-[var(--line)] bg-[var(--surface-1)]"
-        aria-hidden="true"
-      />
-    ),
-  },
-);
-
-const SessionInsightsPanel = dynamic(
-  () => import("@/components/session-insights").then((module) => module.SessionInsightsPanel),
-  {
-    loading: () => (
-      <div
-        className="min-h-[420px] w-full animate-pulse rounded-[24px] border border-[var(--line)] bg-[var(--surface-1)]"
-        aria-hidden="true"
-      />
-    ),
-  },
-);
-
-const PresetLibraryDrawer = dynamic(
-  () => import("@/components/preset-library-drawer").then((module) => module.PresetLibraryDrawer),
-  { ssr: false, loading: () => null },
-);
-
 const SUPPORTED_FORMATS = [
   "WAV",
   "RF64",
@@ -178,9 +151,10 @@ const numberFormatter = new Intl.NumberFormat("en-GB");
 const UI_NOTICE_DURATION_MS = 6000;
 const QUEUE_FILTERS: Array<{ id: QueueFilter; label: string }> = [
   { id: "all", label: "All" },
+  { id: "attention", label: "Needs attention" },
+  { id: "issues", label: "Failed or canceled" },
   { id: "active", label: "Active" },
   { id: "complete", label: "Complete" },
-  { id: "issues", label: "Issues" },
 ];
 const QUEUE_SORTS: Array<{ id: QueueSort; label: string }> = [
   { id: "recent", label: "Newest first" },
@@ -191,7 +165,7 @@ const QUEUE_SORTS: Array<{ id: QueueSort; label: string }> = [
   { id: "name", label: "File name" },
 ];
 const SESSION_TABS: Array<{ id: WorkspaceTab; label: string; icon: typeof Gauge }> = [
-  { id: "queue", label: "Queue", icon: Gauge },
+  { id: "queue", label: "Files", icon: Gauge },
   { id: "compare", label: "Compare", icon: BarChart3 },
   { id: "insights", label: "Insights", icon: Info },
 ];
@@ -204,19 +178,13 @@ const DECODE_PREFERENCES: Array<{
     id: "auto",
     label: "Auto",
     description:
-      "Uses the strict parser for PCM containers and the fastest decoder that still reads compressed files reliably.",
-  },
-  {
-    id: "browser-first",
-    label: "Browser first",
-    description:
-      "Decodes MP3, AAC, FLAC, and Opus through the browser first, and drops to compatibility decoding only if that fails.",
+      "Reads WAV and AIFF directly. Compressed files use this browser's decoder, or the compatibility decoder when the browser can't read them reliably.",
   },
   {
     id: "compatibility-first",
     label: "Compatibility first",
     description:
-      "Sends compressed files through the compatibility decoder first. Slower, and it downloads a decoder of about 31 MB (32,232,419 bytes) the first time it runs, but worth it when a browser's own codecs give inconsistent results.",
+      "Tries the compatibility decoder first for compressed files. It's slower and downloads about 10 MB the first time. Use it when this browser's readings look wrong.",
   },
 ];
 
@@ -246,13 +214,24 @@ function findQueueNavTarget(region: HTMLElement, jobId: string) {
   ).find((element) => element.dataset.jobId === jobId && element.offsetParent !== null);
 }
 
-export function TruePeakWorkbench() {
+// Focus a heading or region from code without adding it to the Tab order.
+function focusWithoutTabStop(target: HTMLElement | null) {
+  if (!target) {
+    return;
+  }
+  if (!target.hasAttribute("tabindex")) {
+    target.setAttribute("tabindex", "-1");
+    target.addEventListener("blur", () => target.removeAttribute("tabindex"), { once: true });
+  }
+  target.focus({ preventScroll: true });
+}
+
+export function TruePeakWorkbench({ telemetryEnabled }: { telemetryEnabled: boolean }) {
   const {
     activeTarget,
     decodePreference,
     draftIsDirty,
     draftIsModified,
-    draftPreviewTarget,
     draftResolution,
     draftStatus,
     handleApplyDraft,
@@ -269,6 +248,7 @@ export function TruePeakWorkbench() {
     setDecodePreference,
     setPersistedAnalysisMode,
     settingsPersistenceIssue,
+    targetChangeCount,
     targetState,
   } = useAnalysisSettings();
   const workspaceRoute = useWorkspaceRoute({
@@ -282,14 +262,13 @@ export function TruePeakWorkbench() {
     compareFilter,
     compareSort,
     compareView,
-    deferredSearchQuery,
     detailTab,
     queueFilter,
     queueSearchDraft,
     queueSort,
-    referenceId,
+    referenceId: routeReferenceId,
     resetQueueView,
-    selectedJobId,
+    selectedJobId: routeSelectedJobId,
     setAnalysisMode,
     setCompareFilter,
     setCompareSort,
@@ -334,10 +313,7 @@ export function TruePeakWorkbench() {
       applyDocumentTheme(next);
       writeThemePreference(next);
     };
-    if (
-      typeof document.startViewTransition === "function" &&
-      !window.matchMedia("(prefers-reduced-motion: reduce)").matches
-    ) {
+    if (typeof document.startViewTransition === "function") {
       document.startViewTransition(flipTheme);
     } else {
       flipTheme();
@@ -360,7 +336,8 @@ export function TruePeakWorkbench() {
   const workspaceTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const advancedInspectorSectionRef = useRef<HTMLElement | null>(null);
   const advancedInspectorHeadingRef = useRef<HTMLHeadingElement | null>(null);
-  const pendingInspectorFocusRef = useRef(false);
+  const pendingInspectorFocusRef = useRef<string | null>(null);
+  const pendingTabFocusRef = useRef<WorkspaceTab | null>(null);
   const [inspectorFocusRequest, setInspectorFocusRequest] = useState(0);
   // Roving-focus state for queue arrow navigation (UX-024): the region wrapping
   // the rows, the job whose row should receive focus after the next commit, and
@@ -368,11 +345,29 @@ export function TruePeakWorkbench() {
   const queueRegionRef = useRef<HTMLDivElement | null>(null);
   const pendingQueueFocusRef = useRef<string | null>(null);
   const pendingQueueFocusRecoveryRef = useRef<string[] | null>(null);
+  // The row focus is in. React sends no blur when it removes the focused element,
+  // so this still names a row that lost focus by moving to a restored row's place.
+  const focusedQueueRowRef = useRef<string | null>(null);
   const [queueFocusTick, setQueueFocusTick] = useState(0);
 
   useEffect(() => {
     mainRef.current?.setAttribute("data-hydrated", "true");
   }, []);
+
+  // Fetch the on-demand panels while the page is idle, so opening one later does
+  // not depend on the network still being there. Not on a connection that is
+  // metered or slow.
+  useEffect(() => {
+    if (connectionSavingActive) {
+      return;
+    }
+    if (typeof window.requestIdleCallback !== "function") {
+      const timer = window.setTimeout(preloadLazyPanels, 2000);
+      return () => window.clearTimeout(timer);
+    }
+    const handle = window.requestIdleCallback(preloadLazyPanels);
+    return () => window.cancelIdleCallback(handle);
+  }, [connectionSavingActive]);
 
   const setHistoryEnabled = useCallback((next: boolean) => {
     if (!next && workspaceDrawer === "history") {
@@ -463,6 +458,10 @@ export function TruePeakWorkbench() {
     timer.focused = false;
     resumeUiNoticeTimer();
   }, [resumeUiNoticeTimer]);
+  const dismissUiNotice = useCallback(() => {
+    pauseUiNoticeTimer();
+    setUiNotice(null);
+  }, [pauseUiNoticeTimer]);
 
   const connectionNoticeShownRef = useRef(false);
   useEffect(() => {
@@ -471,7 +470,7 @@ export function TruePeakWorkbench() {
     }
     connectionNoticeShownRef.current = true;
     pushUiNotice(
-      `${connectionSavingStatus === "save-data" ? "Data Saver is on" : "A slow connection was detected"}. The approximately 31 MB compatibility decoder will stay off unless you allow it in Advanced options.`,
+      `${connectionSavingStatus === "save-data" ? "Data Saver is on" : "This connection looks slow"}, so the compatibility decoder will stay off (about 10 MB). Files that need it will fail until you allow it in Home > Advanced options.`,
     );
   }, [connectionSavingActive, connectionSavingStatus, pushUiNotice]);
 
@@ -480,7 +479,6 @@ export function TruePeakWorkbench() {
     completedJobs,
     restoreSettled,
     recentSessions,
-    notice,
     errorNotice,
     dismissErrorNotice,
     persistentNotice,
@@ -507,20 +505,24 @@ export function TruePeakWorkbench() {
     allowCompatibilityDecoder: compatibilityDecoderAllowed,
     analysisMode,
     decodePreference,
+    onNotice: pushUiNotice,
     persistHistory: historyEnabled,
     parallelPreference,
     recoveryWritesAllowed,
     restoreReady: true,
   });
 
+  // Follows a restored row to the file that took its place.
+  const referenceId = currentJobId(jobs, routeReferenceId);
+  const selectedJobId = currentJobId(jobs, routeSelectedJobId);
   const completionAnnouncement = useCompletionAnnouncer(jobs);
   const {
     batchProgress,
     currentModeLabel,
-    hottestTruePeak,
     queueAverage,
     queueCounts,
-    queueShownLabel,
+    queueFilterCounts,
+    queueResultAnnouncement,
     queueViewIsFiltered,
     resolvedSelectedJobId,
     selectedJob,
@@ -530,12 +532,12 @@ export function TruePeakWorkbench() {
     sortedQueueJobs,
     sortedQueueJobsRef,
     targetingEnabled,
+    visibleQueueCount,
   } = useQueueView({
     activeTarget,
     activeWorkspaceTab,
     analysisMode,
     completedJobs,
-    deferredSearchQuery,
     jobs,
     parallelLimit,
     queueFilter,
@@ -543,46 +545,51 @@ export function TruePeakWorkbench() {
     queueSort,
     selectedJobId,
   });
-  // The advanced list renders every row, so it renders from a deferred copy
-  // to keep filter, sort, and view switches responsive. Keyboard navigation
+  // The advanced list renders every row, so a new filter, sort or search shows
+  // in a deferred render to keep those controls responsive. Keyboard navigation
   // and selection keep using the up-to-date list.
-  const deferredQueueJobs = useDeferredValue(sortedQueueJobs);
+  const deferredQueueJobs = useDeferredView(sortedQueueJobs, jobs);
   // Two independent channels (UX-035): a persistent warning region holds
   // worker and storage/recovery failures with clear warning styling until they resolve,
   // while a separate transient polite region carries short-lived action
   // confirmations. Sharing one slot meant a persistent failure permanently
   // masked later feedback (and its announcement).
   const persistentWarning = workerCircuitIssue ?? persistenceIssue ?? settingsPersistenceIssue;
-  const transientNotice = uiNotice ?? notice;
   const persistentAction = workerCircuitIssue
     ? { label: "Retry analysis", onClick: retryAnalysis }
     : persistenceIssue == null && settingsPersistenceIssue != null
       ? { label: "Try saving again", onClick: retrySettingsPersistence }
       : null;
+  // The warning sits at the top of the page. Someone further down hears it, and
+  // sees this pointer to it.
+  useEffect(() => {
+    if (persistentWarning && window.scrollY > 0) {
+      pushUiNotice("There's a warning at the top of the page.");
+    }
+  }, [persistentWarning, pushUiNotice]);
   const showHomeSupportSection = jobs.length > 0 || historyEnabled || recentSessions.length > 0;
   const queueEmptyCopy = jobs.length
     ? {
         title: "No files match this view",
-        body: "Reset the queue view to show the current session again, or add more files.",
+        body: "Reset the view to show every file in this session, or add more files.",
         actionLabel: "Reset view",
       }
     : {
-        title: "No files queued yet",
+        title: "No files yet",
         body: "Add audio files to start a local loudness and true peak review.",
         actionLabel: "Add files",
       };
-  const simpleInlineInspector = activeWorkspaceTab === "queue" && uiMode === "simple" && isLargeScreen;
-  // Advanced now shows the inspector inline only on large screens; below the
-  // breakpoint it uses the drawer just like Simple (UX-014), so selecting an
-  // early row no longer scrolls past the whole queue to a distant inline panel.
-  const advancedInlineInspector = activeWorkspaceTab === "queue" && uiMode === "advanced" && isLargeScreen;
-  const useInlineInspector = simpleInlineInspector || advancedInlineInspector;
-  const showInlineInspector = !!selectedJob && useInlineInspector;
+  // Advanced shows the inspector inline on large screens. Everywhere else a
+  // file opens in the drawer (UX-014), so the answer to a click is on screen
+  // however long the list is.
+  const opensFilesInline = uiMode === "advanced" && isLargeScreen;
+  const advancedInlineInspector = activeWorkspaceTab === "queue" && opensFilesInline;
+  const showInlineInspector = !!selectedJob && advancedInlineInspector;
   const inspectorDrawerOpen =
     workspaceDrawer === "inspector" &&
     !!selectedJob &&
     activeWorkspaceTab === "queue" &&
-    !useInlineInspector;
+    !opensFilesInline;
 
   // Progress ticks replace the job arrays without changing which ids they
   // hold, so the id Sets are keyed on the id lists. Route normalisation then
@@ -602,6 +609,7 @@ export function TruePeakWorkbench() {
     completedJobIds,
     historyEnabled,
     jobIds,
+    resolvedReferenceId: referenceId,
     resolvedSelectedJobId,
     restoreSettled,
     selectedJobAvailable,
@@ -610,6 +618,7 @@ export function TruePeakWorkbench() {
     completedJobIds,
     historyEnabled,
     jobIds,
+    referenceId,
     resolvedSelectedJobId,
     restoreSettled,
     selectedJobAvailable,
@@ -639,27 +648,18 @@ export function TruePeakWorkbench() {
     }
   }, [workspaceScreen]);
 
-  useEffect(() => {
-    if (workspaceScreen === "home") {
-      document.title = "TruePeak";
-      return;
-    }
-    const tabLabel = SESSION_TABS.find((tab) => tab.id === activeWorkspaceTab)?.label ?? "Queue";
-    document.title = `${tabLabel} · Review session · TruePeak`;
-  }, [activeWorkspaceTab, workspaceScreen]);
+  // Rendered as the page's only <title> (app/page.tsx leaves it out of the
+  // metadata). Setting document.title instead lost the session title on every
+  // direct load: Next's metadata hydrates after this component's effects, and
+  // React then rewrites the title element with the static text.
+  const pageTitle = workspaceScreen === "home"
+    ? "TruePeak: check LUFS and true peak in your browser"
+    : `${SESSION_TABS.find((tab) => tab.id === activeWorkspaceTab)?.label ?? "Files"} · Review session · TruePeak`;
 
   // Dismissing a notice removes the focused button, so focus moves to a
   // stable target instead of falling to <body>.
   const focusStableTarget = useCallback(() => {
-    const target = sessionHeadingRef.current ?? mainRef.current;
-    if (!target) {
-      return;
-    }
-    if (!target.hasAttribute("tabindex")) {
-      target.setAttribute("tabindex", "-1");
-      target.addEventListener("blur", () => target.removeAttribute("tabindex"), { once: true });
-    }
-    target.focus({ preventScroll: true });
+    focusWithoutTabStop(sessionHeadingRef.current ?? mainRef.current);
   }, []);
   const handleDismissError = useCallback(() => {
     dismissErrorNotice();
@@ -693,7 +693,6 @@ export function TruePeakWorkbench() {
     enqueueFiles,
     importSession,
     onFilesAdded: handleFilesAdded,
-    pushUiNotice,
   });
 
   // Rendered above the inspector (inline or drawer) whenever the explicitly
@@ -739,10 +738,6 @@ export function TruePeakWorkbench() {
       </div>
     ) : null;
 
-  const retrySingleJob = useCallback((jobId: string) => {
-    retryJob(jobId);
-  }, [retryJob]);
-
   // aria-disabled, not disabled: the button stays focusable when the last
   // issue clears, so focus does not drop to <body>.
   const retryIssueJobs = () => {
@@ -752,8 +747,8 @@ export function TruePeakWorkbench() {
     retryIssues();
   };
 
-  // Read at call time so a detail-tab switch does not replace selectJob (and
-  // with it chooseJob, which every queue row receives).
+  // Read at call time so a detail-tab switch does not replace chooseJob,
+  // which every queue row receives.
   const detailTabRef = useRef(detailTab);
   useEffect(() => {
     detailTabRef.current = detailTab;
@@ -764,14 +759,17 @@ export function TruePeakWorkbench() {
   // the current layout (UX-014). A deliberate open always reveals a row that
   // the current filter/search hides, so the inspector resolves to the intended
   // file instead of falling back to the first visible row.
-  const selectJob = useCallback((jobId: string, options?: { scrollToInline?: boolean }) => {
+  // The inline panel sits below the whole list (and may be on another tab), so
+  // opening a file there also scrolls to it and focuses its heading; the drawer
+  // takes focus on its own.
+  const chooseJob = useCallback((jobId: string) => {
     const isHidden = !sortedQueueJobsRef.current.some((job) => job.id === jobId);
     if (isHidden) {
       setQueueSearchDraft("");
     }
 
-    if (options?.scrollToInline && !isHidden) {
-      pendingInspectorFocusRef.current = true;
+    if (opensFilesInline) {
+      pendingInspectorFocusRef.current = jobId;
       setInspectorFocusRequest((current) => current + 1);
     }
 
@@ -780,7 +778,7 @@ export function TruePeakWorkbench() {
       tab: "queue",
       job: jobId,
       detail: detailTabRef.current || "overview",
-      drawer: useInlineInspector ? null : "inspector",
+      drawer: opensFilesInline ? null : "inspector",
     };
 
     if (isHidden) {
@@ -789,13 +787,7 @@ export function TruePeakWorkbench() {
     }
 
     updateWorkspaceRoute(updates, { history: "push" });
-  }, [setQueueSearchDraft, sortedQueueJobsRef, useInlineInspector, updateWorkspaceRoute]);
-
-  const chooseJob = useCallback((jobId: string) => {
-    // Only the advanced inline layout needs the programmatic scroll/focus to the
-    // detail panel below the queue; the drawer traps focus on its own.
-    selectJob(jobId, { scrollToInline: advancedInlineInspector });
-  }, [advancedInlineInspector, selectJob]);
+  }, [opensFilesInline, setQueueSearchDraft, sortedQueueJobsRef, updateWorkspaceRoute]);
 
   // Arrow-key roving navigation: move selection AND DOM focus together so focus
   // never diverges from the highlighted row, and Enter always acts on the row
@@ -870,18 +862,56 @@ export function TruePeakWorkbench() {
   };
 
   useEffect(() => {
-    if (!pendingInspectorFocusRef.current || !advancedInlineInspector || !selectedJob) {
+    // Wait for the file that was asked for, and for the list above the panel to
+    // reach its final length: opening a filtered-out file brings rows back. The
+    // list still leaves the file out until the deferred search has caught up.
+    if (
+      !advancedInlineInspector ||
+      !selectedJob ||
+      selectedJobHiddenByFilter ||
+      pendingInspectorFocusRef.current !== selectedJob.id ||
+      deferredQueueJobs !== sortedQueueJobs
+    ) {
       return;
     }
 
-    pendingInspectorFocusRef.current = false;
     const frame = window.requestAnimationFrame(() => {
+      pendingInspectorFocusRef.current = null;
       advancedInspectorSectionRef.current?.scrollIntoView({ block: "start" });
       advancedInspectorHeadingRef.current?.focus({ preventScroll: true });
     });
 
     return () => window.cancelAnimationFrame(frame);
-  }, [advancedInlineInspector, inspectorFocusRequest, selectedJob]);
+  }, [advancedInlineInspector, deferredQueueJobs, inspectorFocusRequest, selectedJob, selectedJobHiddenByFilter, sortedQueueJobs]);
+
+  // Go to files and Open compare unmount with the view they are in, so focus
+  // moves to the tab they opened.
+  useEffect(() => {
+    if (pendingTabFocusRef.current !== activeWorkspaceTab) {
+      return;
+    }
+    pendingTabFocusRef.current = null;
+    workspaceTabRefs.current[SESSION_TABS.findIndex((tab) => tab.id === activeWorkspaceTab)]?.focus();
+  }, [activeWorkspaceTab]);
+
+  // Closing the file drawer gives focus back to the control that opened it. A
+  // file opened from Compare or Insights has none left, so its row takes over.
+  // This runs after the drawer's own cleanup, which restores focus.
+  const inspectorDrawerWasOpenRef = useRef(false);
+  useEffect(() => {
+    const wasOpen = inspectorDrawerWasOpenRef.current;
+    inspectorDrawerWasOpenRef.current = inspectorDrawerOpen;
+    const region = queueRegionRef.current;
+    if (!wasOpen || inspectorDrawerOpen || !region || !selectedJob) {
+      return;
+    }
+    // With nothing to go back to, focus is on <body> or still in the closing
+    // drawer, which is inert while it slides out.
+    const active = document.activeElement;
+    if (!active || active.contains(region) || active.closest("[inert]")) {
+      findQueueNavTarget(region, selectedJob.id)?.focus();
+    }
+  }, [inspectorDrawerOpen, selectedJob]);
 
   // Move DOM focus onto the highlighted row's primary control after arrow-key
   // navigation so focus follows selection and the newly focused, labeled
@@ -893,7 +923,8 @@ export function TruePeakWorkbench() {
   // control (or its whole row) away: the row itself if it is still listed,
   // else the next row, else the previous one, else the queue region. It acts
   // only once the deferred advanced list has caught up with the real one, and
-  // only when focus was actually lost.
+  // only when focus was actually lost. A file that moves into the place of a
+  // restored row is recovered the same way.
   useEffect(() => {
     const region = queueRegionRef.current;
     if (!region) {
@@ -901,7 +932,12 @@ export function TruePeakWorkbench() {
     }
     const listSettled = deferredQueueJobs === sortedQueueJobs;
 
-    const recovery = pendingQueueFocusRecoveryRef.current;
+    const focusedRow = focusedQueueRowRef.current;
+    const recovery = pendingQueueFocusRecoveryRef.current ?? (
+      focusedRow && sortedQueueJobs.some((job) => job.id === focusedRow && job.replacedJobId)
+        ? [focusedRow]
+        : null
+    );
     if (recovery && listSettled) {
       pendingQueueFocusRecoveryRef.current = null;
       const active = document.activeElement;
@@ -947,6 +983,36 @@ export function TruePeakWorkbench() {
     setQueueFocusTick((current) => current + 1);
   }, [cancelJob, queueFocusCandidates]);
 
+  // Clearing saved history disables or removes the button that asked for it,
+  // sometimes with its whole section. Focus moves to the heading of the nearest
+  // surrounding part that is still there.
+  const historyFocusAncestorsRef = useRef<Element[] | null>(null);
+  const clearHistoryAndKeepFocus = useCallback(() => {
+    const ancestors: Element[] = [];
+    for (let node = document.activeElement?.parentElement; node; node = node.parentElement) {
+      ancestors.push(node);
+    }
+    const cleared = clearRecentSessions();
+    historyFocusAncestorsRef.current = cleared ? ancestors : null;
+    return cleared;
+  }, [clearRecentSessions]);
+  useEffect(() => {
+    const ancestors = historyFocusAncestorsRef.current;
+    if (!ancestors || recentSessions.length) {
+      return;
+    }
+    historyFocusAncestorsRef.current = null;
+    const active = document.activeElement;
+    if (active && active !== document.body && !active.matches(":disabled")) {
+      return;
+    }
+    const heading = ancestors
+      .filter((element) => element.isConnected)
+      .map((element) => element.querySelector<HTMLElement>("h1, h2"))
+      .find((element) => element != null);
+    focusWithoutTabStop(heading ?? mainRef.current);
+  }, [recentSessions]);
+
   const {
     closeConfirmDialog,
     confirmDialogCopy,
@@ -958,13 +1024,17 @@ export function TruePeakWorkbench() {
     requestRemoveJob,
     runConfirmedAction,
   } = useConfirmDialog({
+    activeTarget,
     clearFinished,
-    clearRecentSessions,
+    clearRecentSessions: clearHistoryAndKeepFocus,
     clearSession,
     handleCancelDraft,
+    historyEnabled,
+    jobs,
     pushUiNotice,
     removeJob: removeJobAndRecoverFocus,
     setWorkspaceDrawer,
+    targetState,
     workspaceDrawer,
   });
 
@@ -972,10 +1042,20 @@ export function TruePeakWorkbench() {
     pendingHomeHeadingFocusRef.current = workspaceScreen === "session";
     setWorkspaceScreen("home");
   }, [setWorkspaceScreen, workspaceScreen]);
-  const openCompare = useCallback(() => setWorkspaceTab("compare"), [setWorkspaceTab]);
+  const openTabAndFocus = useCallback((tab: WorkspaceTab) => {
+    pendingTabFocusRef.current = tab;
+    setWorkspaceTab(tab);
+  }, [setWorkspaceTab]);
+  const openCompare = useCallback(() => openTabAndFocus("compare"), [openTabAndFocus]);
   const openHistory = useCallback(() => setWorkspaceDrawer("history"), [setWorkspaceDrawer]);
   const openPresetLibrary = useCallback(() => setWorkspaceDrawer("presets"), [setWorkspaceDrawer]);
-  const openQueue = useCallback(() => setWorkspaceTab("queue"), [setWorkspaceTab]);
+  const openQueue = useCallback(() => openTabAndFocus("queue"), [openTabAndFocus]);
+  const targetNotice = useTargetChangeNotice({
+    activeTarget,
+    resultCount: completedJobs.length,
+    targetChangeCount,
+    pushUiNotice,
+  });
   const closePresetDrawer = useCallback(() => {
     // Escape, backdrop click, and the Close button all route through
     // here (browser Back does not - see WP-17 notes). A dirty draft
@@ -1011,7 +1091,7 @@ export function TruePeakWorkbench() {
     parallelPreference,
     requestClearFinished,
     requestClearSession,
-    retryJob: retrySingleJob,
+    retryJob,
     route: { analysisMode, detailTab, uiMode },
     setAnalysisMode,
     setCompatibilityDecoderAllowed: setCompatibilityDecoderOptIn,
@@ -1047,7 +1127,7 @@ export function TruePeakWorkbench() {
     parallelPreference,
     requestClearFinished,
     requestClearSession,
-    retrySingleJob,
+    retryJob,
     setAnalysisMode,
     setDecodePreference,
     setDetailTab,
@@ -1089,12 +1169,13 @@ export function TruePeakWorkbench() {
     </>
   ) : null;
 
+  const hottestPeak = sessionStats.hottestPeakJob?.result;
   const sessionOverviewCards = (
-    <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-      <MetricTile label="Queued now" value={numberFormatter.format(jobs.length)} hint={jobs.length ? "Files already in the current session" : "No files queued yet"} accent={jobs.length > 0} />
+    <div className="grid gap-3 sm:grid-cols-2">
+      <MetricTile label="Files" value={numberFormatter.format(jobs.length)} hint={jobs.length ? "In the current session" : "No files yet"} accent={jobs.length > 0} />
       <MetricTile label="Completed" value={numberFormatter.format(completedJobs.length)} hint="Results ready to inspect or export" />
       <MetricTile label="Average LUFS" value={formatLufs(queueAverage)} hint={completedJobs.length ? "Average across valid integrated readings" : "Waiting for finished analyses"} />
-      <MetricTile label="Hottest true peak" value={formatPeakDbtp(hottestTruePeak)} hint={completedJobs.length ? "Highest measured peak so far" : "Waiting for finished analyses"} />
+      <MetricTile label="Hottest true peak" value={<MetricReading value={formatPeakDbtp(hottestPeak?.metrics.truePeakDbtp)} overCeiling={analysisMode === "targeted" && hottestPeak != null && isTruePeakOverLimit(hottestPeak.metrics.truePeakDbtp, hottestPeak.target)} />} hint={completedJobs.length ? "Highest measured peak so far" : "Waiting for finished analyses"} />
     </div>
   );
 
@@ -1102,6 +1183,7 @@ export function TruePeakWorkbench() {
     <WorkspaceCommandProvider value={commandContextValue}>
       <WorkspaceSessionProvider value={sessionContextValue}>
       <>
+      <title>{pageTitle}</title>
       <ThemeSynchronizer />
       <a href="#truepeak-content" className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-[60] focus:rounded-full focus:bg-[var(--surface-1)] focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-[var(--ink)] focus:shadow-[var(--shadow-elevated)]">
         Skip to main content
@@ -1125,7 +1207,7 @@ export function TruePeakWorkbench() {
         type="file"
         hidden
         multiple
-        accept="audio/*,.wav,.rf64,.aif,.aiff,.aifc,.mp3,.m4a,.aac,.flac,.ogg,.opus"
+        accept={AUDIO_FILE_ACCEPT}
         onChange={(event) => handleFiles(event.target.files)}
       />
       <input
@@ -1145,14 +1227,14 @@ export function TruePeakWorkbench() {
               </div>
               <h1 ref={homeHeadingRef} tabIndex={-1} className="mt-4 focus:outline-hidden focus-visible:ring-2 focus-visible:ring-[var(--accent)]"><TruePeakLogo size="lg" subtitle="Loudness and true peak review" titleClassName="leading-none" /></h1>
               <p className="mt-3 max-w-[60rem] text-sm leading-6 text-[var(--muted)] sm:text-base">
-                Load a batch, measure LUFS and true peak, and review delivery targets without sending files anywhere. Use it as a review aid, not a certified compliance meter.
+                For people who deliver music, podcasts, and broadcast audio. TruePeak compares each file with your loudness target and tells you how much to turn it up or down.
               </p>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2 lg:shrink-0">
               <ThemeToggle onToggle={toggleTheme} />
               <Button type="button" size="sm" variant="secondary" onClick={openSessionPicker}>
                 <FolderOpen className="h-4 w-4" />
-                Open session
+                Open session file
               </Button>
               {jobs.length ? (
                 <Button type="button" size="sm" variant="secondary" onClick={openSessionWorkspace}>
@@ -1171,7 +1253,7 @@ export function TruePeakWorkbench() {
             >
               <div className="rounded-[26px] border-2 border-dashed border-[var(--accent)] bg-[var(--surface-1)] px-8 py-6 text-center shadow-[var(--shadow-elevated)]">
                 <div className="text-lg font-semibold text-[var(--ink)]">Drop audio files to add them</div>
-                <div className="mt-1 text-sm text-[var(--muted)]">They join the current session queue. Folders are scanned for audio.</div>
+                <div className="mt-1 text-sm text-[var(--muted)]">They join the current session. Folders are scanned for audio.</div>
               </div>
             </div>
           ) : null}
@@ -1188,13 +1270,14 @@ export function TruePeakWorkbench() {
           inside may come and go. */}
       <WorkspaceNotices
         persistentWarning={persistentWarning}
-        transientNotice={transientNotice}
+        transientNotice={uiNotice}
         persistentAction={persistentAction}
         errorNotice={errorNotice}
         onDismissError={handleDismissError}
         persistentNotice={persistentNotice}
         onDismissPersistentNotice={handleDismissPersistentNotice}
         onTransientNoticeHold={holdUiNotice}
+        onDismissTransientNotice={dismissUiNotice}
       />
 
       {workspaceScreen === "home" ? (
@@ -1203,46 +1286,23 @@ export function TruePeakWorkbench() {
             supportedFormats={SUPPORTED_FORMATS}
             decodeOptions={DECODE_PREFERENCES}
             parallelLimit={parallelLimit}
+            telemetryEnabled={telemetryEnabled}
           />
 
           {showHomeSupportSection ? (
-          <section className="grid gap-6 xl:grid-cols-[minmax(0,1.18fr)_minmax(360px,0.82fr)] xl:items-stretch">
-            <Card className="h-full min-h-[548px] p-5 sm:p-6">
-              <div className="flex h-full flex-col">
-                <div className="flex flex-col gap-4 xl:flex-row xl:items-start xl:justify-between">
-                  <div>
-                    <div className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">Session snapshot</div>
-                    <h2 className="mt-2 text-balance text-2xl font-semibold text-[var(--ink)]">Where the current run stands</h2>
-                    <p className="mt-2 max-w-[56rem] text-sm leading-6 text-[var(--muted)]">
-                      Your queue and finished results stay put as you move between the home screen, the simple table, and the advanced tools.
-                    </p>
-                  </div>
+          <section className={cn("grid gap-6 xl:grid-cols-[minmax(0,1.18fr)_minmax(360px,0.82fr)]", historyEnabled && "xl:items-start")}>
+            <Card className="p-5 sm:p-6">
+              <div className="flex flex-col">
+                <div className="flex flex-col gap-4 xl:flex-row xl:items-center xl:justify-between">
+                  <h2 className="text-balance text-2xl font-semibold text-[var(--ink)]">Current session</h2>
                   {jobs.length ? (
-                    <Button type="button" size="sm" variant="secondary" onClick={openSessionWorkspace}>
+                    <Button type="button" size="sm" variant="secondary" onClick={openSessionWorkspace} className="sm:self-start xl:shrink-0">
                       <BarChart3 className="h-4 w-4" />
-                      Open results
+                      Resume session
                     </Button>
                   ) : null}
                 </div>
                 <div className="mt-5">{sessionOverviewCards}</div>
-                <div className="mt-5 grid flex-1 gap-3 lg:grid-cols-2">
-                  <div className="flex h-full min-h-[176px] flex-col rounded-[24px] border border-[var(--line)]/80 bg-[var(--surface-1)] px-5 py-5">
-                    <div className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">Current workflow</div>
-                    <div className="mt-3 text-base font-semibold text-[var(--ink)]">{uiMode === "simple" ? "Simple view is ready" : "Advanced view is ready"}</div>
-                    <p className="mt-3 text-sm leading-6 text-[var(--muted)]">
-                      {uiMode === "simple"
-                        ? "Simple keeps the table in front, with file details following from the list."
-                        : "Advanced keeps compare, insights, and deeper controls together in one place."}
-                    </p>
-                  </div>
-                  <div className="flex h-full min-h-[176px] flex-col rounded-[24px] border border-[var(--line)]/80 bg-[var(--surface-1)] px-5 py-5">
-                    <div className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">Supported formats</div>
-                    <div className="mt-3 text-base font-semibold text-[var(--ink)]">{SUPPORTED_FORMATS.join(", ")}</div>
-                    <p className="mt-3 text-sm leading-6 text-[var(--muted)]">
-                      Set the decode path up front, then the review stays on the results.
-                    </p>
-                  </div>
-                </div>
               </div>
             </Card>
 
@@ -1256,40 +1316,19 @@ export function TruePeakWorkbench() {
               />
               {historyEnabled ? (
                 <RecentSessionsPanel className="min-h-[260px]" recentSessions={recentSessions} compact onClear={requestClearHistory} />
-              ) : (
-                <Card className="h-full min-h-[260px] p-5 sm:p-6">
-                  <div className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">Workflow notes</div>
-                  <h2 className="mt-2 text-2xl font-semibold text-[var(--ink)]">How the defaults are set</h2>
-                  <div className="mt-5 grid gap-3 sm:grid-cols-2">
-                    <div className="flex h-full min-h-[160px] flex-col rounded-[22px] border border-[var(--line)]/80 bg-[var(--surface-1)] p-4">
-                      <div className="text-sm font-semibold text-[var(--ink)]">Simple starts first</div>
-                      <p className="mt-2 text-sm leading-6 text-[var(--muted)]">
-                        Start in the table view, then switch to Advanced only when you want compare, insights, or deeper preset control.
-                      </p>
-                    </div>
-                    <div className="flex h-full min-h-[160px] flex-col rounded-[22px] border border-[var(--line)]/80 bg-[var(--surface-1)] p-4">
-                      <div className="text-sm font-semibold text-[var(--ink)]">Saved history is optional</div>
-                      <p className="mt-2 text-sm leading-6 text-[var(--muted)]">
-                        Completed runs use local recovery storage until you clear the session. Saved history is an optional, separate summary list.
-                      </p>
-                    </div>
-                  </div>
-                </Card>
-              )}
+              ) : null}
             </div>
           </section>
           ) : null}
         </>
       ) : (
         <>
-          <WorkspaceSummaryRail
-            variant={uiMode === "advanced" ? "compact" : "default"}
-          />
+          <WorkspaceSummaryRail />
 
           {uiMode === "advanced" ? (
-            <div className="rounded-[20px] border border-[var(--line)]/70 bg-[var(--surface-1)]/72 p-1.5">
+            <div className="@container rounded-[20px] border border-[var(--line)]/70 bg-[var(--surface-1)]/72 p-1.5">
               {/* Full-width three-item segmented row: equal thirds fit on one
-                  line at every width instead of wrapping Queue/Compare onto one
+                  line at every width instead of wrapping Files/Compare onto one
                   row and Insights onto another (UX-036). The icon drops below
                   sm and the label truncates so the segments never overflow on a
                   narrow phone. */}
@@ -1312,7 +1351,7 @@ export function TruePeakWorkbench() {
                       onClick={() => setWorkspaceTab(tab.id)}
                       onKeyDown={(event) => handleWorkspaceTabKeyDown(event, index)}
                       className={cn(
-                        "inline-flex min-w-0 items-center justify-center gap-1.5 rounded-[16px] border px-2 py-2.5 text-sm font-semibold transition-[background-color,border-color,color,scale] duration-150 ease-out motion-safe:active:scale-[0.97] aria-selected:transition-[scale] focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-[var(--accent)]",
+                        "inline-flex min-w-0 flex-col items-center justify-center gap-1.5 rounded-[16px] border px-2 py-2.5 @[26rem]:flex-row text-sm font-semibold transition-[background-color,border-color,color,scale] duration-150 ease-out motion-safe:active:scale-[0.97] aria-selected:transition-[scale] focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-[var(--accent)]",
                         selected
                           ? "border-[color:var(--accent)] bg-[color:var(--accent-soft)] text-[var(--ink)] forced-colors:border-[Highlight] forced-colors:bg-[Highlight] forced-colors:text-[HighlightText] forced-colors:forced-color-adjust-none"
                           : "border-[var(--line)] bg-[var(--surface-0)] text-[var(--muted)] hover:border-[color:var(--accent)]/35 hover:text-[var(--ink)]",
@@ -1333,48 +1372,28 @@ export function TruePeakWorkbench() {
           {activeWorkspaceTab === "queue" ? (
             <section id="workspace-panel-queue" role={uiMode === "advanced" ? "tabpanel" : undefined} aria-labelledby={uiMode === "advanced" ? "workspace-tab-queue" : undefined} className="space-y-6">
               <div className={cn("min-w-0", uiMode === "advanced" ? "space-y-4" : "space-y-6")}>
-                <Card className={cn(uiMode === "advanced" ? "p-4 sm:p-5" : "p-5 sm:p-6")}>
-                  <div className={cn("flex flex-col gap-4", uiMode === "advanced" ? "lg:flex-row lg:items-center lg:justify-between" : "xl:flex-row xl:items-end xl:justify-between")}>
-                    <div className="min-w-0">
-                      <div className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">
-                        {uiMode === "simple" ? "Results table" : "Queue"}
-                      </div>
-                      <h2 className={cn("mt-2 text-balance font-semibold text-[var(--ink)]", uiMode === "advanced" ? "text-xl" : "text-2xl")}>
-                        {uiMode === "simple"
-                          ? "Scan the batch first, then open the files that need attention"
-                          : "Review the batch, then inspect the selected file below"}
-                      </h2>
-                      {uiMode === "advanced" ? (
-                        <p className="mt-1 max-w-2xl text-sm leading-6 text-[var(--muted)]">
-                          Select a row to update the detail section below while filters, sort, and progress stay compact.
-                        </p>
-                      ) : null}
-                    </div>
+                <Card data-queue-list className={cn(uiMode === "advanced" ? "p-4 sm:p-5" : "p-5 sm:p-6")}>
+                  <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
+                    <h2 className={cn("font-semibold text-[var(--ink)]", uiMode === "advanced" ? "text-xl" : "text-2xl")}>
+                      Files
+                    </h2>
                     <div className="flex flex-wrap items-center gap-2">
                       <Button type="button" size="sm" variant="secondary" onClick={retryIssueJobs} aria-disabled={!queueCounts.issues}>
                         <RefreshCcw className="h-4 w-4" />
-                        Retry issues
+                        Retry failed or canceled
                       </Button>
-                      <Button type="button" size="sm" variant="secondary" onClick={openPicker}>
+                      {/* Phones have it in the toolbar, which is always on screen. */}
+                      <Button type="button" size="sm" variant="secondary" onClick={openPicker} className="max-sm:hidden">
                         <Plus className="h-4 w-4" />
                         Add files
                       </Button>
                     </div>
                   </div>
 
-                  {/* Only the "N of M shown" chip lives here now. The per-status
-                      counts (active / complete / issues) were duplicated by the
-                      filter buttons directly below and by the summary rail, so
-                      the status chips were removed to give each count one
-                      canonical home (UX-010 / UX-036). */}
-                  <div className={cn("flex flex-wrap gap-2 text-[0.6875rem] uppercase tracking-[0.16em] text-[var(--muted)]", uiMode === "advanced" ? "mt-4" : "mt-5")}>
-                    <span className="rounded-full border border-[var(--line)] bg-[var(--surface-1)] px-3 py-1.5">{queueShownLabel}</span>
-                  </div>
-
-                  <div className={cn("grid gap-4 xl:grid-cols-[minmax(0,1fr)_auto] xl:items-end", uiMode === "advanced" ? "mt-4" : "mt-5")}>
+                  <div className="mt-4 grid grid-cols-[minmax(0,1fr)] gap-4 xl:grid-cols-[minmax(0,1fr)_auto] xl:items-end">
                     <div className="relative w-full">
                       <label htmlFor="queue-search" className="sr-only">
-                        Search the current queue
+                        Search files
                       </label>
                       <Search className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--muted)]" />
                       <input
@@ -1386,62 +1405,73 @@ export function TruePeakWorkbench() {
                         aria-keyshortcuts="/"
                         autoComplete="off"
                         spellCheck={false}
-                        placeholder="Search by file, status, preset, decoder, or layout…"
+                        placeholder="Search by name, verdict, preset, or format"
                         className={cn("w-full rounded-full border border-[var(--control-line)] bg-[var(--surface-1)] pl-11 pr-4 text-sm text-[var(--ink)] focus-visible:outline-hidden transition-[border-color,background-color] duration-200 ease-out focus:border-[var(--accent)] focus-visible:ring-2 focus-visible:ring-[var(--accent)]", uiMode === "advanced" ? "h-10" : "h-11")}
                       />
                     </div>
                     <div className="flex flex-col gap-3 xl:items-end">
-                      <div role="group" aria-label="Filter queue items" className="flex flex-wrap items-center gap-2">
+                      <div role="group" aria-label="Filter files" className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
                         {QUEUE_FILTERS.map((filter) => (
-                          <button
+                          <Button
                             key={filter.id}
                             type="button"
+                            size="sm"
+                            variant={queueFilter === filter.id ? "primary" : "secondary"}
                             aria-pressed={queueFilter === filter.id}
                             onClick={() => setQueueFilter(filter.id)}
-                            className={cn(
-                              "rounded-full border px-3 text-xs font-semibold uppercase tracking-[0.16em] transition-[background-color,border-color,color,scale] duration-150 ease-out motion-safe:active:scale-[0.97] aria-pressed:transition-[scale] focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-[var(--accent)]",
-                              uiMode === "advanced" ? "py-1.5" : "py-2",
-                              queueFilter === filter.id
-                                ? "border-[color:var(--accent)] bg-[color:var(--accent-soft)] text-[var(--ink)]"
-                                : "border-[var(--line)] bg-[var(--surface-1)] text-[var(--muted)] hover:border-[color:var(--accent)]/30",
-                            )}
+                            className={cn(FORCED_COLORS_PRESSED, "tabular-nums")}
                           >
-                            {filter.label} ({queueCounts[filter.id]})
-                          </button>
+                            {filter.label} ({queueFilterCounts[filter.id]})
+                          </Button>
                         ))}
                       </div>
-                      {/* Vertical and trailing padding sit on the select, not the
-                          label, so the chip has no dead zone around it. */}
-                      <label htmlFor="queue-sort" className="inline-flex items-center gap-2 rounded-full border border-[var(--control-line)] bg-[var(--surface-1)] pl-4 text-sm text-[var(--muted)]">
-                        <ArrowUpDown className="h-4 w-4" />
-                        <span>Sort:</span>
-                        <select id="queue-sort" name="queue-sort" value={queueSort} onChange={(event) => setQueueSort(event.target.value as QueueSort)} className={cn("rounded-[8px] bg-transparent pr-4 font-semibold text-[var(--ink)] focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-[var(--accent)]", uiMode === "advanced" ? "py-1.5" : "py-2")}>
-                          {QUEUE_SORTS.map((option) => (
-                            <option key={option.id} value={option.id}>{option.label}</option>
-                          ))}
-                        </select>
-                      </label>
-                      {queueViewIsFiltered ? (
-                        <Button type="button" size="sm" variant="ghost" onClick={resetQueueViewAndFocusSearch} aria-label="Reset view" title="Clears queue search, filters, and sort">
-                          <RefreshCcw className="h-4 w-4" aria-hidden="true" />
-                          Reset view
-                        </Button>
-                      ) : null}
+                      <div className="flex flex-wrap items-center gap-2">
+                        {/* Vertical and trailing padding sit on the select, not the
+                            label, so the chip has no dead zone around it. */}
+                        <label htmlFor="queue-sort" className="inline-flex items-center gap-2 rounded-full border border-[var(--control-line)] bg-[var(--surface-1)] pl-4 text-sm text-[var(--muted)]">
+                          <ArrowUpDown className="h-4 w-4" />
+                          <span>Sort:</span>
+                          <select id="queue-sort" name="queue-sort" value={queueSort} onChange={(event) => setQueueSort(event.target.value as QueueSort)} className={cn("rounded-[8px] bg-transparent pl-1 font-semibold text-[var(--ink)] focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-[var(--accent)]", uiMode === "advanced" ? "py-1.5" : "py-2")}>
+                            {QUEUE_SORTS.map((option) => (
+                              <option key={option.id} value={option.id}>{option.label}</option>
+                            ))}
+                          </select>
+                        </label>
+                        {queueViewIsFiltered ? (
+                          <Button type="button" size="sm" variant="ghost" onClick={resetQueueViewAndFocusSearch} aria-label="Reset view" title="Clears search, filters, and sort">
+                            <RefreshCcw className="h-4 w-4" aria-hidden="true" />
+                            Reset view
+                          </Button>
+                        ) : null}
+                      </div>
                     </div>
                   </div>
 
-                  <p className={cn("text-xs leading-5 text-[var(--muted)]", uiMode === "advanced" ? "mt-4" : "mt-5")}>
-                    Keyboard: arrows move, Enter opens, / searches.
-                  </p>
+                  <div role="status" aria-live="polite" className="sr-only">
+                    {queueResultAnnouncement}
+                  </div>
+                  <div className="mt-4 flex flex-wrap gap-x-4 text-xs leading-5 text-[var(--muted)]">
+                    {queueViewIsFiltered ? (
+                      <span className="tabular-nums text-[var(--ink)]">{visibleQueueCount} of {jobs.length} shown</span>
+                    ) : null}
+                    <span className="pointer-coarse:hidden">Keyboard: arrows move, Enter opens, / searches.</span>
+                  </div>
 
                   <div
                     ref={queueRegionRef}
                     role="region"
-                    aria-label="File queue"
+                    aria-label="Files"
                     tabIndex={-1}
                     aria-keyshortcuts="ArrowUp ArrowDown Home End Enter"
                     className="mt-2 space-y-4"
                     onKeyDown={handleQueueKeyDown}
+                    onFocus={(event) => {
+                      focusedQueueRowRef.current = event.target.closest("article, tr")
+                        ?.querySelector<HTMLElement>('[data-queue-nav="true"]')?.dataset.jobId ?? null;
+                    }}
+                    onBlur={() => {
+                      focusedQueueRowRef.current = null;
+                    }}
                   >
                     {sortedQueueJobs.length ? (
                       uiMode === "simple" ? (
@@ -1452,20 +1482,20 @@ export function TruePeakWorkbench() {
                           onCancelJob={cancelJobAndRecoverFocus}
                           onOpenJob={chooseJob}
                           onRemoveJob={requestRemoveJob}
-                          onRetryJob={retrySingleJob}
+                          onRetryJob={retryJob}
                         />
                       ) : (
                         <div className="grid gap-2">
                           {deferredQueueJobs.map((job) => (
                             <AdvancedQueueRow
-                              key={job.id}
+                              key={job.replacedJobId ?? job.id}
                               job={job}
                               selected={job.id === selectedJob?.id}
                               analysisMode={analysisMode}
                               onCancelJob={cancelJobAndRecoverFocus}
                               onOpenJob={chooseJob}
                               onRemoveJob={requestRemoveJob}
-                              onRetryJob={retrySingleJob}
+                              onRetryJob={retryJob}
                             />
                           ))}
                         </div>
@@ -1482,13 +1512,7 @@ export function TruePeakWorkbench() {
                   </div>
                 </Card>
 
-                {uiMode === "simple" && showInlineInspector && selectedJob ? (
-                  <div className="min-w-0">
-                    {inspectorSlot}
-                  </div>
-                ) : null}
-
-                {uiMode === "advanced" && showInlineInspector && selectedJob ? (
+                {showInlineInspector ? (
                   <section
                     ref={advancedInspectorSectionRef}
                     id="selected-file-details"
@@ -1571,7 +1595,6 @@ export function TruePeakWorkbench() {
         open={workspaceDrawer === "presets" && targetingEnabled}
         onClose={closePresetDrawer}
         activeTarget={activeTarget}
-        draftTarget={draftPreviewTarget}
         fieldErrors={draftResolution.errors}
         draftStatusMessage={draftStatus}
         draftIsValid={draftResolution.isValid}
@@ -1582,6 +1605,7 @@ export function TruePeakWorkbench() {
         customTargetLufs={targetState.draft.customTargetLufs}
         customTruePeak={targetState.draft.customTruePeak}
         policy={targetState.draft.policy}
+        targetNotice={targetNotice}
         onSelectPreset={handleSelectPreset}
         onToleranceChange={handleToleranceChange}
         onCustomTargetLufsChange={handleCustomTargetLufsChange}
@@ -1596,18 +1620,16 @@ export function TruePeakWorkbench() {
         open={workspaceDrawer === "history" && historyEnabled}
         onClose={() => setWorkspaceDrawer("none")}
         title="Saved history"
-        description="Completed analyses stored locally in this browser. Turn saved history on only when you want quick recall between sessions."
         mobileMode="full"
         desktopClassName="lg:w-[min(760px,96vw)]"
       >
-        <RecentSessionsPanel recentSessions={recentSessions} onClear={requestClearHistory} />
+        <RecentSessionsPanel className="h-auto" recentSessions={recentSessions} onClear={requestClearHistory} />
       </DrawerPanel>
 
       <DrawerPanel
         open={inspectorDrawerOpen}
         onClose={() => setWorkspaceDrawer("none")}
         title="File details"
-        description="Review loudness, timeline, and technical details without leaving the current list."
         mobileMode="sheet"
         desktopClassName="lg:w-[min(760px,96vw)]"
       >

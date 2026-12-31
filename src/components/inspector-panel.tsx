@@ -1,37 +1,23 @@
 "use client";
 
 import { memo, useEffect, useRef, type KeyboardEvent, type Ref } from "react";
-import dynamic from "next/dynamic";
-import { BarChart3, CircleAlert, LoaderCircle, RefreshCcw, Square } from "lucide-react";
-import { getComplianceSummary } from "@/audio/compliance";
-import { describeIntegratedInvalidReason, formatDb, formatDuration, formatIntegratedLufs, formatLoudnessRange, formatLufs, formatPeakDbtp, formatPresetLufs, formatPresetPeakDbtp, formatRelativeDb, formatRelativeLu, formatTimestamp } from "@/lib/format";
+import { BarChart3, CircleAlert, LoaderCircle, RefreshCcw, Square, TriangleAlert } from "lucide-react";
+import { describeNextStep, getComplianceSummary, getShownGain, isIncompleteResult, isTruePeakOverLimit } from "@/audio/compliance";
+import { getSourceBitDepth } from "@/audio/export";
+import { GAIN_POLICY_LEGEND, gainPolicyDefinition } from "@/audio/presets";
+import { clearTargetFromMetrics } from "@/audio/targeting";
+import { describeIntegratedInvalidReason, formatDb, formatDuration, formatIntegratedLufs, formatLoudnessRange, formatLoudnessReading, formatPeakDbtp, formatPresetLufs, formatPresetPeakDbtp, formatRelativeDb, formatRelativeLu, formatTimestamp } from "@/lib/format";
 import { describeJobBadges, getJobErrorDisplay, getViewOnlyHint } from "@/lib/job-ui";
 import { complianceToneClass, statusToneClass } from "@/lib/status-tone";
 import { isActiveJob, isIssueJob } from "@/lib/session-selectors";
 import { cn } from "@/lib/utils";
 import type { AnalysisJob, AnalysisMode, DecoderMode, SourceFormat } from "@/types/audio";
+import { TimelineChart } from "@/components/lazy-panels";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
 import { useWorkspaceCommands, useWorkspaceSession } from "@/components/workspace-contexts";
-
-// uPlot and the chart wiring only matter once someone opens the Timeline tab
-// of a completed result, so keep them out of the initial bundle. The
-// placeholder mirrors the chart layout to avoid a layout shift.
-const TimelineChart = dynamic(
-  () => import("@/components/timeline-chart").then((module) => module.TimelineChart),
-  {
-    ssr: false,
-    loading: () => (
-      <div className="space-y-3" aria-hidden="true">
-        <div className="h-7" />
-        <div className="min-h-[250px] w-full animate-pulse rounded-[24px] border border-[var(--line)] bg-[var(--surface-1)]" />
-        <div className="min-h-[220px] w-full animate-pulse rounded-[24px] border border-[var(--line)] bg-[var(--surface-1)]" />
-      </div>
-    ),
-  },
-);
 
 export type InspectorDetailTab = "overview" | "timeline" | "metadata";
 
@@ -96,24 +82,32 @@ function InspectorMetric({
   value,
   hint,
   accent = false,
+  problem,
 }: {
   label: string;
   value: string;
-  hint: string;
+  hint?: string;
   accent?: boolean;
+  /** Replaces the hint and marks the reading, with an icon as well as the colour. */
+  problem?: string | null;
 }) {
   return (
     <div
       className={cn(
         "min-w-0 rounded-[20px] border px-4 py-4",
-        accent
-          ? "border-[color:var(--accent)]/18 bg-[color:var(--accent-soft)]"
-          : "border-[var(--line)]/80 bg-[var(--surface-1)]",
+        problem
+          ? "border-[var(--danger-line)] bg-[var(--danger-soft)]"
+          : accent
+            ? "border-[color:var(--accent)]/18 bg-[color:var(--accent-soft)]"
+            : "border-[var(--line)]/80 bg-[var(--surface-1)]",
       )}
     >
       <div className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">{label}</div>
-      <div className="mt-2 break-words text-xl font-semibold text-[var(--ink)] tabular-nums">{value}</div>
-      <p className="mt-2 break-words text-xs leading-5 text-[var(--muted)]">{hint}</p>
+      <div className={cn("mt-2 flex items-center gap-2 text-xl font-semibold tabular-nums", problem ? "text-[var(--danger)]" : "text-[var(--ink)]")}>
+        {problem ? <TriangleAlert className="h-5 w-5 shrink-0" aria-hidden="true" /> : null}
+        <span className="min-w-0 break-words">{value}</span>
+      </div>
+      {problem || hint ? <p className={cn("mt-2 break-words text-xs leading-5", problem ? "text-[var(--ink)]" : "text-[var(--muted)]")}>{problem ?? hint}</p> : null}
     </div>
   );
 }
@@ -182,6 +176,7 @@ const InspectorPanelContent = memo(function InspectorPanelContent({
 }) {
   const result = job.result ?? null;
   const selectedTarget = result?.target ?? null;
+  const shownGain = result ? getShownGain(result) : null;
   const processingSeconds =
     job.status === "complete" && job.startedAtMs != null && job.finishedAtMs != null
       ? Math.max(0, (job.finishedAtMs - job.startedAtMs) / 1000)
@@ -193,8 +188,21 @@ const InspectorPanelContent = memo(function InspectorPanelContent({
         ? `${processingSeconds.toFixed(1)} s`
         : `${Math.round(processingSeconds)} s`;
   const selectedCompliance = result ? getComplianceSummary(result) : null;
-  const selectedNotes = result
-    ? Array.from(new Set([...result.metadata.decodeNotes, ...result.metadata.warnings, ...result.metrics.warnings]))
+  // Keeps each number on the same line as its unit.
+  const nextStep = result && (analysisMode === "targeted" || isIncompleteResult(result))
+    ? describeNextStep(result)?.replace(/(\d) (?=LUFS|LU|dBTP|dB)/g, "$1\u00a0")
+    : null;
+  const peakLimit = selectedTarget ? formatPresetPeakDbtp(selectedTarget.truePeakCeilingDbtp) : null;
+  const overLimitText = (truePeakDbtp: number | null | undefined) =>
+    analysisMode === "targeted" && selectedTarget && isTruePeakOverLimit(truePeakDbtp, selectedTarget)
+      ? `Over the ${peakLimit} limit`
+      : null;
+  // Routine decode notes are on the Technical tab. The capped-gain warning is
+  // left out too: the next step above already says it, with the numbers. So is
+  // the incomplete-file warning, which is the next step.
+  const selectedWarnings = result
+    ? Array.from(new Set([...result.metadata.warnings, ...clearTargetFromMetrics(result.metrics).warnings]))
+        .filter((warning) => warning !== nextStep)
     : [];
   const errorDisplay = getJobErrorDisplay(job.error);
   const viewOnlyHint = getViewOnlyHint(job);
@@ -304,13 +312,14 @@ const InspectorPanelContent = memo(function InspectorPanelContent({
       <div className="flex flex-col gap-4 border-b border-[var(--line)]/80 pb-5">
         <div className="flex flex-col gap-4 xl:flex-row xl:items-start xl:justify-between">
           <div className="min-w-0">
-            <div className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">File details</div>
+            {/* The drawer's title already says it. Only the inline panel has a heading id. */}
+            {headingId ? <div className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">File details</div> : null}
             <h2
               id={headingId}
               ref={headingRef}
               tabIndex={headingTabIndex}
               dir="auto"
-              className="mt-2 break-words text-2xl font-semibold leading-tight text-[var(--ink)] focus:outline-hidden focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              className={cn("break-words text-2xl font-semibold leading-tight text-[var(--ink)] focus:outline-hidden focus-visible:ring-2 focus-visible:ring-[var(--accent)]", headingId && "mt-2")}
             >
               {job.fileName}
             </h2>
@@ -319,6 +328,11 @@ const InspectorPanelContent = memo(function InspectorPanelContent({
                 <Badge key={badge.key} className={badge.className}>{badge.label}</Badge>
               ))}
             </div>
+            {nextStep ? (
+              <p data-next-step="" className="mt-4 max-w-[68ch] text-pretty text-base leading-7 text-[var(--ink)]">
+                {nextStep}
+              </p>
+            ) : null}
             {viewOnlyHint ? (
               <p className="mt-3 max-w-2xl text-sm leading-6 text-[var(--muted)]">
                 {viewOnlyHint}
@@ -353,18 +367,18 @@ const InspectorPanelContent = memo(function InspectorPanelContent({
 
         {result ? (
           <div className={cn("grid gap-3", analysisMode === "targeted" ? "md:grid-cols-2 2xl:grid-cols-3" : "md:grid-cols-2 xl:grid-cols-3")}>
-            <InspectorMetric label="Integrated" value={formatIntegratedLufs(result.metrics)} hint={result.metrics.integratedValid === false ? describeIntegratedInvalidReason(result.metrics.integratedInvalidReason) : selectedTarget?.label ?? "Measured loudness"} accent />
-            <InspectorMetric label="True peak" value={formatPeakDbtp(result.metrics.truePeakDbtp)} hint="Measured true peak" />
-            <InspectorMetric label="LRA" value={formatLoudnessRange(result.metrics)} hint={result.metrics.loudnessRangeValid === false ? "Fewer than two complete 3 second windows" : result.metrics.loudnessRangeUnstable === true ? "Program is under 60 seconds; LRA is not statistically stable" : "Loudness range"} />
+            <InspectorMetric label="Integrated" value={formatIntegratedLufs(result.metrics)} hint={result.metrics.integratedValid === false ? describeIntegratedInvalidReason(result.metrics.integratedInvalidReason) : selectedTarget ? `Target ${formatPresetLufs(selectedTarget.loudnessTargetLufs)}` : "Loudness of the whole file"} accent />
+            <InspectorMetric label="True peak" value={formatPeakDbtp(result.metrics.truePeakDbtp)} hint="Highest level, including between samples" problem={overLimitText(result.metrics.truePeakDbtp)} />
+            <InspectorMetric label="LRA" value={formatLoudnessRange(result.metrics)} hint={result.metrics.loudnessRangeValid === false ? "Too short to measure a range" : result.metrics.loudnessRangeUnstable === true ? "Under 60 seconds, so this may not be reliable" : "Loudness range"} />
             {analysisMode === "targeted" ? (
               <>
-                <InspectorMetric label="Gain move" value={formatRelativeDb(result.metrics.targetDeltaDb)} hint={result.metrics.normalizationLimited ? "Limited by ceiling" : "Planned normalization move"} />
-                <InspectorMetric label="Projected peak" value={formatPeakDbtp(result.metrics.projectedTruePeakDbtp)} hint="After planned normalization" />
+                <InspectorMetric label="Suggested gain" value={formatRelativeDb(shownGain?.targetDeltaDb)} hint={shownGain?.normalizationLimited ? "Held at the true peak limit" : "To reach the target"} />
+                <InspectorMetric label="Projected peak" value={formatPeakDbtp(shownGain?.projectedTruePeakDbtp)} hint="After the suggested gain" problem={overLimitText(shownGain?.projectedTruePeakDbtp)} />
               </>
             ) : (
               <>
-                <InspectorMetric label="Ungated" value={formatLufs(result.metrics.ungatedLufs)} hint="Reference before gating" />
-                <InspectorMetric label="Sample peak" value={formatDb(result.metrics.samplePeakDbfs, "dBFS")} hint="Highest sample peak" />
+                <InspectorMetric label="Ungated" value={formatLoudnessReading(result.metrics.ungatedLufs)} hint="Average with quiet parts included" />
+                <InspectorMetric label="Sample peak" value={formatDb(result.metrics.samplePeakDbfs, "dBFS")} hint="Highest single sample" />
               </>
             )}
             <InspectorMetric label="Duration" value={formatDuration(result.metadata.durationSeconds)} hint={result.metadata.channelLayout.name} />
@@ -419,23 +433,25 @@ const InspectorPanelContent = memo(function InspectorPanelContent({
                 <LoaderCircle className="h-5 w-5 text-[var(--accent)]" aria-hidden="true" />
               </span>
             ) : (
-              <CircleAlert className="h-5 w-5 text-[var(--accent)]" aria-hidden="true" />
+              <CircleAlert className={cn("h-5 w-5", job.status === "failed" ? "text-[var(--danger)]" : "text-[var(--muted)]")} aria-hidden="true" />
             )}
             <div className="text-[0.6875rem] uppercase tracking-[0.18em]">Status</div>
           </div>
           <div className="mt-4 flex items-center justify-between gap-3 text-sm text-[var(--muted)]">
             <span>{job.progressLabel}</span>
-            <span className="tabular-nums">{Math.round(job.progressPercent * 100)}%</span>
+            {isActive ? <span className="tabular-nums">{Math.round(job.progressPercent * 100)}%</span> : null}
           </div>
-          <div className="mt-3">
-            <Progress value={job.progressPercent * 100} label={`${job.fileName}: ${job.progressLabel}`} />
-          </div>
+          {isActive ? (
+            <div className="mt-3">
+              <Progress value={job.progressPercent * 100} label={`${job.fileName}: ${job.progressLabel}`} />
+            </div>
+          ) : null}
           <p className="mt-4 text-sm leading-6 text-[var(--muted)]">
             {errorDisplay?.summary ?? "Results, charts, and file details will appear here as soon as analysis finishes."}
           </p>
           {errorDisplay?.detail ? (
             <details className="mt-3 rounded-[18px] border border-[var(--line)] bg-[var(--surface-0)] px-4 py-3 text-sm leading-6 text-[var(--muted)]">
-              <summary className="cursor-pointer font-semibold text-[var(--ink)]">Failure details</summary>
+              <summary className="cursor-pointer font-semibold text-[var(--ink)]">Technical details</summary>
               <p className="mt-3">{errorDisplay.detail}</p>
             </details>
           ) : null}
@@ -447,19 +463,19 @@ const InspectorPanelContent = memo(function InspectorPanelContent({
           <section className="rounded-[24px] border border-[var(--line)]/80 bg-[var(--surface-1)] p-5">
             <h3 className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">Loudness</h3>
             <div className="mt-4 grid gap-3 md:grid-cols-2">
-              <InspectorMetric label="Integrated" value={formatIntegratedLufs(result.metrics)} hint={result.metrics.integratedValid === false ? describeIntegratedInvalidReason(result.metrics.integratedInvalidReason) : "Primary LUFS reading"} accent />
-              <InspectorMetric label="Ungated" value={formatLufs(result.metrics.ungatedLufs)} hint="Before gating" />
-              <InspectorMetric label="Max momentary" value={formatLufs(result.metrics.maxMomentaryLufs)} hint="400 ms window" />
-              <InspectorMetric label="Max short-term" value={formatLufs(result.metrics.maxShortTermLufs)} hint="3 second window" />
+              <InspectorMetric label="Integrated" value={formatIntegratedLufs(result.metrics)} hint={result.metrics.integratedValid === false ? describeIntegratedInvalidReason(result.metrics.integratedInvalidReason) : "Loudness of the whole file"} accent />
+              <InspectorMetric label="Ungated" value={formatLoudnessReading(result.metrics.ungatedLufs)} hint="Average with quiet parts included" />
+              <InspectorMetric label="Max momentary" value={formatLoudnessReading(result.metrics.maxMomentaryLufs)} hint="400 ms window" />
+              <InspectorMetric label="Max short-term" value={formatLoudnessReading(result.metrics.maxShortTermLufs)} hint="3 second window" />
             </div>
           </section>
 
           <section className="rounded-[24px] border border-[var(--line)]/80 bg-[var(--surface-1)] p-5">
             <h3 className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">Peaks and dynamics</h3>
             <div className="mt-4 grid gap-3 md:grid-cols-2">
-              <InspectorMetric label="True peak" value={formatPeakDbtp(result.metrics.truePeakDbtp)} hint="Measured true peak" accent />
-              <InspectorMetric label="Sample peak" value={formatDb(result.metrics.samplePeakDbfs, "dBFS")} hint="Highest sample peak" />
-              <InspectorMetric label="LRA" value={formatLoudnessRange(result.metrics)} hint={result.metrics.loudnessRangeValid === false ? "Fewer than two complete 3 second windows" : result.metrics.loudnessRangeUnstable === true ? "Program is under 60 seconds; LRA is not statistically stable" : "Loudness range"} />
+              <InspectorMetric label="True peak" value={formatPeakDbtp(result.metrics.truePeakDbtp)} hint="Highest level, including between samples" problem={overLimitText(result.metrics.truePeakDbtp)} accent />
+              <InspectorMetric label="Sample peak" value={formatDb(result.metrics.samplePeakDbfs, "dBFS")} hint="Highest single sample" />
+              <InspectorMetric label="LRA" value={formatLoudnessRange(result.metrics)} hint={result.metrics.loudnessRangeValid === false ? "Too short to measure a range" : result.metrics.loudnessRangeUnstable === true ? "Under 60 seconds, so this may not be reliable" : "Loudness range"} />
               <InspectorMetric label="Timeline points" value={String(result.metrics.timeline.timeSeconds.length)} hint="Momentary, short-term, and peak samples" />
             </div>
           </section>
@@ -468,14 +484,14 @@ const InspectorPanelContent = memo(function InspectorPanelContent({
             <section className="rounded-[24px] border border-[var(--line)]/80 bg-[var(--surface-1)] p-5">
               <h3 className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">Normalization and delivery</h3>
               <div className="mt-4 grid gap-3 md:grid-cols-2">
-                <InspectorMetric label="Requested move" value={formatRelativeDb(result.metrics.unclampedTargetDeltaDb)} hint="Needed before ceiling protection" />
-                <InspectorMetric label="Applied move" value={formatRelativeDb(result.metrics.targetDeltaDb)} hint={result.metrics.normalizationLimited ? "Capped to protect projected true peak" : "Move toward target"} accent={result.metrics.normalizationLimited} />
-                <InspectorMetric label="Projected peak" value={formatPeakDbtp(result.metrics.projectedTruePeakDbtp)} hint="After planned normalization" />
-                <InspectorMetric label="Policy" value={selectedTarget.policy === "protect-true-peak" ? "Protect ceiling" : "Hit target"} hint="Current normalization strategy" />
+                <InspectorMetric label="Gain to reach target" value={formatRelativeDb(shownGain?.unclampedTargetDeltaDb)} hint="Ignores the true peak limit" />
+                <InspectorMetric label="Suggested gain" value={formatRelativeDb(shownGain?.targetDeltaDb)} hint={shownGain?.normalizationLimited ? "Held at the true peak limit" : "To reach the target"} accent={shownGain?.normalizationLimited} />
+                <InspectorMetric label="Projected peak" value={formatPeakDbtp(shownGain?.projectedTruePeakDbtp)} hint="After the suggested gain" problem={overLimitText(shownGain?.projectedTruePeakDbtp)} />
+                <InspectorMetric label="Policy" value={gainPolicyDefinition(selectedTarget.policy).label} hint={GAIN_POLICY_LEGEND} />
               </div>
               <div className="mt-4 flex flex-wrap gap-2">
                 <Badge className="border-[var(--line)] bg-[var(--surface-0)] text-[var(--muted)]">Target {formatPresetLufs(selectedTarget.loudnessTargetLufs)}</Badge>
-                <Badge className="border-[var(--line)] bg-[var(--surface-0)] text-[var(--muted)]">Ceiling {formatPresetPeakDbtp(selectedTarget.truePeakCeilingDbtp)}</Badge>
+                <Badge className="border-[var(--line)] bg-[var(--surface-0)] text-[var(--muted)]">True peak limit <span className="ml-1 normal-case">{peakLimit}</span></Badge>
                 {selectedCompliance ? (
                   <Badge className={complianceToneClass(selectedCompliance.state)}>
                     Delta {formatRelativeLu(selectedCompliance.deltaFromTargetLufs)}
@@ -487,7 +503,7 @@ const InspectorPanelContent = memo(function InspectorPanelContent({
             <section className="rounded-[24px] border border-[var(--line)]/80 bg-[var(--surface-1)] p-5 text-sm leading-6 text-[var(--muted)]">
               <div className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">No target active</div>
               <p className="mt-3">
-                These numbers are the measured source values. No gain move or compliance label is being applied.
+                These numbers are the measured source values. No suggested gain or verdict applies.
               </p>
             </section>
           )}
@@ -511,14 +527,14 @@ const InspectorPanelContent = memo(function InspectorPanelContent({
               fallback that resolves to the solid --warning on engines without
               color-mix, which would put warning-coloured text on a
               warning-coloured panel. */}
-          {selectedNotes.length ? (
+          {selectedWarnings.length ? (
             <section className="rounded-[24px] border border-[var(--warning-line)] bg-[var(--warning-soft)] p-5">
               <div className="flex items-center gap-2 text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--warning)]">
                 <CircleAlert className="h-4 w-4" aria-hidden="true" />
-                Notes and warnings
+                Warnings
               </div>
               <div className="mt-4 space-y-2 text-sm leading-6 text-[var(--ink)]/85">
-                {selectedNotes.map((note) => (
+                {selectedWarnings.map((note) => (
                   <div key={note} className="rounded-[18px] border border-[var(--line)] bg-[var(--surface-2)]/60 px-4 py-3">
                     {note}
                   </div>
@@ -531,16 +547,13 @@ const InspectorPanelContent = memo(function InspectorPanelContent({
 
       {result && detailTab === "timeline" ? (
         <div id="inspector-panel-timeline" role="tabpanel" aria-labelledby="inspector-tab-timeline" className="mt-5 space-y-4">
-          <section className="rounded-[24px] border border-[var(--line)]/80 bg-[var(--surface-1)] p-5">
-            <div className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">Timeline review</div>
-            <div className="mt-4">
-              <TimelineChart timeline={result.metrics.timeline} />
-            </div>
+          <section className="rounded-[24px] border border-[var(--line)]/80 bg-[var(--surface-1)] p-3 sm:p-5">
+            <TimelineChart timeline={result.metrics.timeline} target={analysisMode === "targeted" ? selectedTarget : null} />
           </section>
           <div className="grid gap-3 md:grid-cols-3">
-            <InspectorMetric label="Timeline step" value={`${result.metrics.timeline.stepDurationSeconds.toFixed(1)} s`} hint="Sampling interval for plotted values" />
+            <InspectorMetric label="Timeline step" value={`${result.metrics.timeline.stepDurationSeconds.toFixed(1)} s`} />
             <InspectorMetric label="Timeline points" value={String(result.metrics.timeline.timeSeconds.length)} hint="Momentary, short-term, and peak samples" />
-            <InspectorMetric label="Analysis time" value={formatTimestamp(result.analyzedAt)} hint="When this result was produced" />
+            <InspectorMetric label="Analysis time" value={formatTimestamp(result.analyzedAt)} />
           </div>
         </div>
       ) : null}
@@ -548,19 +561,20 @@ const InspectorPanelContent = memo(function InspectorPanelContent({
       {result && detailTab === "metadata" ? (
         <div id="inspector-panel-metadata" role="tabpanel" aria-labelledby="inspector-tab-metadata" tabIndex={0} className="mt-5 grid gap-4 rounded-[24px] focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-[var(--accent)] xl:grid-cols-2">
           <section className="rounded-[24px] border border-[var(--line)]/80 bg-[var(--surface-1)] p-5">
-            <div className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">Technical metadata</div>
-            <div className="mt-4 grid gap-3 md:grid-cols-2">
+            <div className="grid gap-3 md:grid-cols-2">
               <InspectorMetric
                 label={result.metadata.decoderMode === "browser-audio" ? "Decoded sample rate" : "Sample rate"}
                 value={`${result.metadata.sampleRate.toLocaleString("en-GB")} Hz`}
                 hint={result.metadata.decoderMode === "browser-audio" ? "PCM rate used for analysis" : "Source sample rate"}
                 accent
               />
-              <InspectorMetric label="Bit depth" value={`${result.metadata.bitDepth}-bit`} hint="Parsed container depth" />
+              {getSourceBitDepth(result.metadata) == null
+                ? <InspectorMetric label="Bit depth" value="Not known" hint="Decoded as 32-bit float" />
+                : <InspectorMetric label="Bit depth" value={`${getSourceBitDepth(result.metadata)}-bit`} hint="Parsed container depth" />}
               <InspectorMetric label="Channels" value={String(result.metadata.channelCount)} hint={result.metadata.channelLayout.name} />
-              <InspectorMetric label="Layout confidence" value={result.metadata.channelLayout.guessed ? "Guessed" : "Explicit"} hint={result.metadata.channelLayout.labels.join(" / ")} />
-              <InspectorMetric label="Frame count" value={result.metadata.frameCount.toLocaleString("en-GB")} hint="Decoded sample frames" />
-              <InspectorMetric label="Duration" value={formatDuration(result.metadata.durationSeconds)} hint="Source duration" />
+              <InspectorMetric label="Channel layout" value={result.metadata.channelLayout.guessed ? "Assumed" : "From file"} hint={result.metadata.channelLayout.labels.join(" / ")} />
+              <InspectorMetric label="Frame count" value={result.metadata.frameCount.toLocaleString("en-GB")} />
+              <InspectorMetric label="Duration" value={formatDuration(result.metadata.durationSeconds)} />
               {processingLabel ? <InspectorMetric label="Processing time" value={processingLabel} hint="Read, decode, and analysis for this run" /> : null}
             </div>
           </section>
@@ -578,8 +592,13 @@ const InspectorPanelContent = memo(function InspectorPanelContent({
                 <span className="font-semibold text-[var(--ink)]">Decoder summary</span>: {result.metadata.decoderSummary}
               </div>
               <div className="rounded-[18px] border border-[var(--line)] bg-[var(--surface-0)] px-4 py-3">
-                <span className="font-semibold text-[var(--ink)]">Policy</span>: {selectedTarget ? (selectedTarget.policy === "protect-true-peak" ? "Protect ceiling" : "Hit target") : "Measure only"}
+                <span className="font-semibold text-[var(--ink)]">Policy</span>: {selectedTarget ? gainPolicyDefinition(selectedTarget.policy).label : "Measure only"}
               </div>
+              {result.metadata.decodeNotes.map((note) => (
+                <div key={note} className="rounded-[18px] border border-[var(--line)] bg-[var(--surface-0)] px-4 py-3">
+                  {note}
+                </div>
+              ))}
             </div>
           </section>
         </div>

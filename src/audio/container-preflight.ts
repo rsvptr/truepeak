@@ -6,7 +6,19 @@ import {
 } from "@/audio/container-chunks";
 import type { AudioContainerPreflight } from "@/audio/decode-budget-core";
 
-function inspectFlac(view: DataView): AudioContainerPreflight | null {
+export interface FlacStreamInfoFields {
+  sampleRate: number;
+  channelCount: number;
+  bitDepth: number;
+  /** Null when the encoder wrote 0, which FLAC defines as an unknown length. */
+  frameCount: number | null;
+}
+
+/**
+ * Reads STREAMINFO. An encoder writing to a pipe cannot go back to fill in the
+ * total-samples field, so a zero there leaves the other fields usable.
+ */
+export function readFlacStreamInfo(view: DataView): FlacStreamInfoFields | null {
   if (view.byteLength < 8 || readAscii(view, 0, 4) !== "fLaC") {
     return null;
   }
@@ -45,20 +57,16 @@ function inspectFlac(view: DataView): AudioContainerPreflight | null {
         channelCount <= 0 ||
         !Number.isSafeInteger(bitDepth) ||
         bitDepth <= 0 ||
-        !Number.isSafeInteger(frameCount) ||
-        frameCount <= 0
+        !Number.isSafeInteger(frameCount)
       ) {
         return null;
       }
 
       return {
-        container: "flac",
         sampleRate,
         channelCount,
         bitDepth,
-        frameCount,
-        durationSeconds: frameCount / sampleRate,
-        nativeDecodeSafe: false,
+        frameCount: frameCount > 0 ? frameCount : null,
       };
     }
 
@@ -66,6 +74,24 @@ function inspectFlac(view: DataView): AudioContainerPreflight | null {
   }
 
   return null;
+}
+
+// No length means no footprint, so admission has to treat the file as unknown.
+function inspectFlac(view: DataView): AudioContainerPreflight | null {
+  const info = readFlacStreamInfo(view);
+  if (info?.frameCount == null) {
+    return null;
+  }
+
+  return {
+    container: "flac",
+    sampleRate: info.sampleRate,
+    channelCount: info.channelCount,
+    bitDepth: info.bitDepth,
+    frameCount: info.frameCount,
+    durationSeconds: info.frameCount / info.sampleRate,
+    nativeDecodeSafe: false,
+  };
 }
 
 function inspectWave(view: DataView, totalBytes: number): AudioContainerPreflight | null {

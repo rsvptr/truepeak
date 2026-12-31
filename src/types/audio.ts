@@ -17,7 +17,6 @@ export type SourceFormat =
 
 export type DecodePreference =
   | "auto"
-  | "browser-first"
   | "compatibility-first";
 
 export type DecoderMode = "native-parser" | "browser-audio" | "ffmpeg-wasm";
@@ -185,6 +184,9 @@ export interface AnalysisJob {
   mimeType: string;
   status: JobStatus;
   createdAt: string;
+  // Position within the files added together, which share one createdAt. Only
+  // needed to put them back in order after a restore; absent on older records.
+  addedIndex?: number;
   progressPercent: number;
   progressLabel: string;
   error?: string;
@@ -195,6 +197,11 @@ export interface AnalysisJob {
   // True for jobs restored from this browser's persisted live session after a
   // refresh. Results only, like imported jobs.
   restored?: boolean;
+  // True for a restored row that another open tab still owns.
+  ownedByOtherTab?: boolean;
+  // Id of the restored row whose place this file took (planRestoredReplacements).
+  // Session-local: whatever still refers to that row means this file now.
+  replacedJobId?: string;
   // Structured origin used by portable sessions and report exports. Optional
   // for legacy in-memory/IndexedDB records; consumers infer local/imported/
   // restored origin from the compatibility flags when it is absent.
@@ -226,4 +233,6 @@ export interface RecentSessionEntry {
   channelLayoutName: string;
   decoderLabel: string;
   complianceLabel: string | null;
+  /** The file was cut off, so it has no verdict. Absent on older rows. */
+  incomplete?: true;
 }

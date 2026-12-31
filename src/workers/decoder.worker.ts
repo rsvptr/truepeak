@@ -6,7 +6,9 @@ import {
   assertDecodedFootprint,
   assertSourceWithinBudget,
   decodeFailureDetails,
+  describeIncompleteAudio,
   inspectAudioContainer,
+  isDecodeCutShort,
   resolveDecodeBudget,
   throwIfAborted,
   validateDecodeProbeMetadata,
@@ -32,8 +34,24 @@ const MAX_LOG_LINES = 10;
 const MAX_LOG_LINE_CHARS = 512;
 const MAX_PROBE_BYTES = 64 * 1024;
 const PROBE_TIMEOUT_MS = 15_000;
+const CORE_LOAD_LOCK_NAME = "truepeak-ffmpeg-core-load";
+const CORE_LOAD_LOCK_WAIT_MS = 20_000;
 const FFMPEG_CORE_VERSION = "0.12.9";
 const FFMPEG_WRAPPER_VERSION = "0.12.15";
+// ffmpeg goes by a file's content, so without this list an "audio file" could be a
+// playlist or a script that names other files. Intake takes any audio/* type, so
+// every ordinary audio container in the pinned core is here, supported or not.
+const FFMPEG_AUDIO_FORMATS = [
+  "aac,aiff,flac,matroska,mov,mp3,ogg,w64,wav",
+  "aa,ac3,act,adp,aea,amr,amrnb,amrwb,ape,aptx,aptx_hd,asf,au,avr,bit,caf,codec2",
+  "dsf,dss,dts,dtshd,eac3,epaf,g722,g723_1,g726,g726le,g729,gsm,hcom,iff,ilbc,ircam",
+  "loas,lvf,mlp,mmf,mpc,mpc8,nistsphere,oma,pvf,qcp,rm,rso,s337m,sbc,sds,sdx,shn,sln",
+  "sox,spdif,tak,truehd,tta,voc,vqf,wsd,wv,wve,xwma",
+  // Headerless PCM, which ffmpeg picks by file extension.
+  "alaw,mulaw,s16le,s8,u16le,u8",
+  // Video containers that audio also travels in.
+  "avi,flv,mpeg,mpegts",
+].join(",");
 
 let ffmpegPromise: Promise<FFmpeg> | null = null;
 let ffmpegInstance: FFmpeg | null = null;
@@ -123,6 +141,36 @@ function sniffContainer(buffer: ArrayBuffer) {
   return "unknown";
 }
 
+function nativeContainerFromName(fileName: string) {
+  switch (safeExtension(fileName)) {
+    case "wav":
+    case "rf64":
+      return "wav";
+    case "aif":
+    case "aiff":
+    case "aifc":
+      return "aiff";
+    default:
+      return null;
+  }
+}
+
+// normalizeDecodeFailure matches the start of this sentence to tell the user the
+// file is damaged.
+function unreadableHeaderMessage(container: "wav" | "aiff") {
+  return `The ${container.toUpperCase()} header is incomplete or inconsistent, so it cannot be decoded within safe bounds.`;
+}
+
+function describeUnreadableHeader(container: "wav" | "aiff" | null, error: unknown) {
+  return container && error instanceof DecodeResourceError && error.code === "metadata-unavailable"
+    ? new DecodeResourceError(
+        error.code,
+        `${unreadableHeaderMessage(container)} ${error.message}`,
+        error.retryable,
+      )
+    : error;
+}
+
 function safeExtension(fileName: string) {
   const extension = fileName.split(".").pop()?.toLowerCase();
   if (!extension || extension.length > 8) {
@@ -183,6 +231,86 @@ async function runFfmpegCall<T>(operation: () => Promise<T>) {
   }
 }
 
+async function loadFfmpegInstance(signal: AbortSignal) {
+  const instance = new FFmpeg();
+  ffmpegInstance = instance;
+  instance.on("progress", ({ progress }) => {
+    const activeJobId = ffmpegActiveJobId;
+    if (!activeJobId) {
+      return;
+    }
+
+    const boundedProgress = Number.isFinite(progress)
+      ? Math.max(0, Math.min(1, progress))
+      : 0;
+    postMessageSafe({
+      type: "progress",
+      jobId: activeJobId,
+      progress: Math.min(0.84, 0.24 + boundedProgress * 0.52),
+      label: "Converting for analysis",
+    });
+  });
+  instance.on("log", ({ message }) => {
+    pushFfmpegLog(message);
+  });
+
+  try {
+    await instance.load(
+      {
+        classWorkerURL: getLocalAssetUrl(
+          "ffmpeg",
+          FFMPEG_WRAPPER_VERSION,
+          "worker.js",
+        ),
+        coreURL: getLocalAssetUrl("core", FFMPEG_CORE_VERSION, "ffmpeg-core.js"),
+        wasmURL: getLocalAssetUrl("core", FFMPEG_CORE_VERSION, "ffmpeg-core.wasm"),
+      },
+      { signal },
+    );
+    return instance;
+  } catch (error) {
+    if (ffmpegInstance === instance) {
+      try {
+        instance.terminate();
+      } catch {
+        // Loading may have failed before the nested worker was constructed.
+      }
+      ffmpegInstance = null;
+    }
+    throw error;
+  }
+}
+
+// Loads the core one worker at a time, since lanes that fetch it together can
+// fail on a browser cache write. The browser frees the lock when its worker is
+// terminated, and an aborted load rejects, which frees it too. A load that hangs
+// without either keeps the lock until its own time limit, so waiters stop
+// queueing after a while and load without it.
+async function withCoreLoadLock<T>(signal: AbortSignal, load: () => Promise<T>): Promise<T> {
+  const locks = ctx.navigator?.locks;
+  if (!locks) {
+    return load();
+  }
+
+  let granted = false;
+  try {
+    return await locks.request(
+      CORE_LOAD_LOCK_NAME,
+      { signal: AbortSignal.any([signal, AbortSignal.timeout(CORE_LOAD_LOCK_WAIT_MS)]) },
+      () => {
+        granted = true;
+        throwIfAborted(signal);
+        return load();
+      },
+    );
+  } catch (error) {
+    if (granted || signal.aborted) {
+      throw error;
+    }
+    return load();
+  }
+}
+
 async function getFfmpeg(
   jobId: string,
   signal: AbortSignal,
@@ -191,7 +319,7 @@ async function getFfmpeg(
   if (!allowCompatibilityDecoder) {
     throw new DecodeResourceError(
       "decode-failed",
-      "TruePeak skipped the compatibility decoder because Data Saver or a slow connection is active. To allow its approximately 31 MB download, open Advanced options and enable the compatibility decoder.",
+      "This format needs a decoder of about 10 MB, which is off because of Data Saver or a slow connection. To allow the download, go to Home > Advanced options, then retry.",
     );
   }
   if (!ffmpegPromise) {
@@ -203,51 +331,14 @@ async function getFfmpeg(
       label: "Loading compatibility decoder",
     });
 
-    const instance = new FFmpeg();
-    ffmpegInstance = instance;
-    instance.on("progress", ({ progress }) => {
-      const activeJobId = ffmpegActiveJobId;
-      if (!activeJobId) {
-        return;
-      }
-
-      const boundedProgress = Number.isFinite(progress)
-        ? Math.max(0, Math.min(1, progress))
-        : 0;
-      postMessageSafe({
-        type: "progress",
-        jobId: activeJobId,
-        progress: Math.min(0.84, 0.24 + boundedProgress * 0.52),
-        label: "Transcoding unsupported format in-browser",
-      });
-    });
-    instance.on("log", ({ message }) => {
-      pushFfmpegLog(message);
-    });
-
-    const loading = instance
-      .load(
-        {
-          classWorkerURL: getLocalAssetUrl(
-            "ffmpeg",
-            FFMPEG_WRAPPER_VERSION,
-            "worker.js",
-          ),
-          coreURL: getLocalAssetUrl("core", FFMPEG_CORE_VERSION, "ffmpeg-core.js"),
-          wasmURL: getLocalAssetUrl("core", FFMPEG_CORE_VERSION, "ffmpeg-core.wasm"),
-        },
-        { signal },
-      )
-      .then(() => instance);
-    const tracked = loading.catch(() => {
-      if (ffmpegInstance === instance) {
-        try {
-          instance.terminate();
-        } catch {
-          // Loading may have failed before the nested worker was constructed.
+    const tracked: Promise<FFmpeg> = withCoreLoadLock(signal, () =>
+      loadFfmpegInstance(signal).catch((error) => {
+        if (signal.aborted || ffmpegPromise !== tracked) {
+          throw error;
         }
-        ffmpegInstance = null;
-      }
+        return loadFfmpegInstance(signal);
+      }),
+    ).catch(() => {
       if (ffmpegPromise === tracked) {
         ffmpegPromise = null;
       }
@@ -347,6 +438,7 @@ function sniffMp3(view: DataView): DecodeProbeMetadata | null {
             channelCount,
             frameCount,
             durationSeconds: frameCount / sampleRate,
+            statedDurationSeconds: frameCount / sampleRate,
             codecName: "MP3",
           };
         }
@@ -363,6 +455,7 @@ function sniffMp3(view: DataView): DecodeProbeMetadata | null {
           channelCount,
           frameCount,
           durationSeconds: frameCount / sampleRate,
+          statedDurationSeconds: frameCount / sampleRate,
           codecName: "MP3",
         };
       }
@@ -370,6 +463,10 @@ function sniffMp3(view: DataView): DecodeProbeMetadata | null {
   }
   return null;
 }
+
+// HE-AAC headers carry the core rate, which is half the rate it decodes at. A
+// header rate this low can be either, so only ffprobe can settle it.
+const MAX_AMBIGUOUS_AAC_RATE = 24_000;
 
 function sniffAdts(view: DataView): DecodeProbeMetadata | null {
   const sampleRates = [
@@ -413,7 +510,7 @@ function sniffAdts(view: DataView): DecodeProbeMetadata | null {
     offset += packetBytes;
   }
 
-  if (adtsFrames === 0 || frameCount <= 0) {
+  if (adtsFrames === 0 || frameCount <= 0 || sampleRate <= MAX_AMBIGUOUS_AAC_RATE) {
     return null;
   }
   const trailingBytes = view.byteLength - offset;
@@ -449,6 +546,74 @@ function findLastOggPage(view: DataView) {
   return -1;
 }
 
+/**
+ * Reads a file that holds one Vorbis stream and nothing else. Anything else, such
+ * as joined recordings, a second track or damage, is left to ffprobe.
+ */
+function sniffOggVorbis(view: DataView): DecodeProbeMetadata | null {
+  // The identification header is alone on the first page, behind one lacing value:
+  // type and name (7), version (4), channels (1), rate (4), three bitrates (12) and
+  // both block sizes (1).
+  if (view.byteLength < 58 || asciiAt(view, 28, 7) !== "\x01vorbis" || view.getUint32(35, true) !== 0) {
+    return null;
+  }
+  const serial = view.getUint32(14, true);
+  const channelCount = view.getUint8(39);
+  const sampleRate = view.getUint32(40, true);
+  const maxPacketFrames = 2 ** (view.getUint8(56) >> 4) / 2;
+  let firstEnd = 0n;
+  let lastEnd = 0n;
+  let firstPageFrames = 0;
+
+  for (let offset = 0; offset < view.byteLength; ) {
+    const segments = offset + 27 <= view.byteLength ? view.getUint8(offset + 26) : 0;
+    let end = offset + 27 + segments;
+    if (
+      end > view.byteLength ||
+      asciiAt(view, offset, 4) !== "OggS" ||
+      view.getUint32(offset + 14, true) !== serial ||
+      // A second beginning-of-stream page starts another recording.
+      ((view.getUint8(offset + 5) & 0x2) !== 0) !== (offset === 0)
+    ) {
+      return null;
+    }
+    let packets = 0;
+    for (let index = 0; index < segments; index += 1) {
+      const lacing = view.getUint8(offset + 27 + index);
+      end += lacing;
+      packets += lacing < 255 ? 1 : 0;
+    }
+    // Where the audio up to this page ends. Headers say 0, and a page on which no
+    // packet ends says -1.
+    const granule = view.getBigInt64(offset + 6, true);
+    if (granule > 0n) {
+      if (granule < lastEnd) {
+        return null;
+      }
+      if (firstEnd === 0n) {
+        firstEnd = granule;
+        firstPageFrames = packets * maxPacketFrames;
+      }
+      lastEnd = granule;
+    }
+    offset = end;
+  }
+
+  // A stream cut from a longer one starts at a high position, so count from the first
+  // audio page. That page is counted at the most it can hold, so the size is never
+  // too small for the decoded audio.
+  const frameCount = Number(lastEnd - firstEnd) + firstPageFrames;
+  return channelCount > 0 && sampleRate > 0 && sampleRate <= 768_000 && frameCount > 0
+    ? {
+        sampleRate,
+        channelCount,
+        frameCount,
+        durationSeconds: frameCount / sampleRate,
+        codecName: "Vorbis",
+      }
+    : null;
+}
+
 function sniffOgg(view: DataView): DecodeProbeMetadata | null {
   if (findAscii(view, "OggS", Math.min(view.byteLength, 64 * 1024)) < 0) {
     return null;
@@ -478,27 +643,15 @@ function sniffOgg(view: DataView): DecodeProbeMetadata | null {
     }
   }
 
-  const vorbisOffset = findAscii(view, "vorbis", Math.min(view.byteLength, 64 * 1024));
-  if (
-    vorbisOffset > 0 &&
-    view.getUint8(vorbisOffset - 1) === 1 &&
-    vorbisOffset + 11 <= view.byteLength
-  ) {
-    const channelCount = view.getUint8(vorbisOffset + 6);
-    const sampleRate = view.getUint32(vorbisOffset + 7, true);
-    const frameCount = Number(granule);
-    if (channelCount > 0 && sampleRate > 0 && frameCount > 0) {
-      return {
-        sampleRate,
-        channelCount,
-        frameCount,
-        durationSeconds: frameCount / sampleRate,
-        codecName: "Vorbis",
-      };
-    }
-  }
   return null;
 }
+
+// A media timescale from this list that exceeds the sample entry's rate is the
+// real rate: the entry's 16-bit field cannot hold anything above 65,535 Hz.
+const STANDARD_AUDIO_RATES = new Set([
+  8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000,
+  64_000, 88_200, 96_000, 176_400, 192_000,
+]);
 
 interface IsoBox {
   type: string;
@@ -533,6 +686,38 @@ function isoBoxes(view: DataView, start: number, end: number) {
 
 function childIsoBox(view: DataView, parent: IsoBox, type: string) {
   return isoBoxes(view, parent.dataStart, parent.end).find((box) => box.type === type) ?? null;
+}
+
+/**
+ * How long the track plays, or null when the header cannot say. An edit list can
+ * trim the media, and the track header's duration follows it, so the shorter of
+ * the two counts. A fragmented file keeps its length in the fragments, so it is
+ * not checked.
+ */
+function statedMp4Duration(
+  view: DataView,
+  moov: IsoBox,
+  trak: IsoBox,
+  mediaSeconds: number,
+) {
+  if (childIsoBox(view, moov, "mvex")) {
+    return null;
+  }
+  const mvhd = childIsoBox(view, moov, "mvhd");
+  const tkhd = childIsoBox(view, trak, "tkhd");
+  if (!mvhd || !tkhd || mvhd.end < mvhd.dataStart + 32 || tkhd.end < tkhd.dataStart + 36) {
+    return null;
+  }
+  const timescale = view.getUint32(
+    mvhd.dataStart + (view.getUint8(mvhd.dataStart) === 1 ? 20 : 12),
+    false,
+  );
+  const trackTicks = view.getUint8(tkhd.dataStart) === 1
+    ? Number(view.getBigUint64(tkhd.dataStart + 28, false))
+    : view.getUint32(tkhd.dataStart + 20, false);
+  return timescale > 0 && trackTicks > 0
+    ? Math.min(mediaSeconds, trackTicks / timescale)
+    : null;
 }
 
 function sniffMp4(view: DataView): DecodeProbeMetadata | null {
@@ -574,17 +759,30 @@ function sniffMp4(view: DataView): DecodeProbeMetadata | null {
     if (!audioEntry) continue;
     const channelCount = view.getUint16(audioEntry.start + 24, false);
     const sampleRate = view.getUint32(audioEntry.start + 32, false) >>> 16;
+    if (
+      (STANDARD_AUDIO_RATES.has(timescale) && timescale > sampleRate) ||
+      (audioEntry.type === "mp4a" && sampleRate <= MAX_AMBIGUOUS_AAC_RATE)
+    ) {
+      return null;
+    }
     const durationSeconds = Number(durationValue) / timescale;
     // One second of guard covers decoder delay/edit-list rounding without ever
     // reducing the reservation below the container's reported programme span.
     const frameCount = Math.ceil(durationSeconds * sampleRate) + sampleRate;
     if (channelCount > 0 && sampleRate > 0 && frameCount > 0) {
+      const statedDurationSeconds = statedMp4Duration(
+        view,
+        moov,
+        trak,
+        durationSeconds,
+      );
       return {
         sampleRate,
         channelCount,
         frameCount,
         durationSeconds,
         codecName: audioEntry.type,
+        ...(statedDurationSeconds != null ? { statedDurationSeconds } : {}),
       };
     }
   }
@@ -593,7 +791,7 @@ function sniffMp4(view: DataView): DecodeProbeMetadata | null {
 
 function sniffCompressedMetadata(buffer: ArrayBuffer) {
   const view = new DataView(buffer);
-  return sniffMp3(view) ?? sniffAdts(view) ?? sniffOgg(view) ?? sniffMp4(view);
+  return sniffMp3(view) ?? sniffAdts(view) ?? sniffOggVorbis(view) ?? sniffOgg(view) ?? sniffMp4(view);
 }
 
 async function probeFfmpegInput(
@@ -607,12 +805,14 @@ async function probeFfmpegInput(
   const exitCode = await runFfmpegCall(() =>
     ffmpeg.ffprobe(
       [
+        "-format_whitelist",
+        FFMPEG_AUDIO_FORMATS,
         "-v",
-        "error",
+        "warning",
         "-select_streams",
         "a:0",
         "-show_entries",
-        "stream=codec_name,sample_rate,channels,duration,duration_ts,time_base,nb_frames:format=duration",
+        "stream=codec_name,sample_rate,channels,start_time,duration,duration_ts,time_base,nb_frames:format=duration,nb_streams",
         "-of",
         "json",
         safeInput,
@@ -733,12 +933,26 @@ async function probeFfmpegInput(
     );
   }
 
+  // Raw AAC and MP3 without a Xing or VBRI header state no length. ffprobe logs
+  // this line for them, and a quiet passage can make its guess far too long.
+  const durationIsEstimate = ffmpegLogBuffer.some((line) =>
+    line.includes("Estimating duration from bitrate"),
+  );
+  // WebM states only a length for the whole file, which covers every track and
+  // any delay before the first sample.
+  const statedDurationSeconds = durationIsEstimate
+    ? null
+    : positiveNumber(stream?.duration) ??
+      (probe.format?.nb_streams === 1
+        ? positiveNumber(durationSeconds - (positiveNumber(stream?.start_time) ?? 0))
+        : null);
   return {
     sampleRate,
     channelCount,
     frameCount,
     durationSeconds,
     ...(codecName ? { codecName } : {}),
+    ...(statedDurationSeconds != null ? { statedDurationSeconds } : {}),
   };
 }
 
@@ -888,6 +1102,8 @@ async function decodeWithFfmpeg(
     const exitCode = await runFfmpegCall(() =>
       ffmpeg.exec(
         [
+          "-format_whitelist",
+          FFMPEG_AUDIO_FORMATS,
           "-i",
           safeInput,
           "-map",
@@ -967,22 +1183,22 @@ async function decodeWithFfmpeg(
         "Compatibility decoder output did not match the inspected sample rate and channel count.",
       );
     }
-    const durationToleranceSeconds = Math.max(0.25, 4096 / probe.sampleRate);
-    if (asset.durationSeconds + durationToleranceSeconds < probe.durationSeconds) {
-      throw new DecodeResourceError(
-        "truncated-output",
-        "Compatibility decoding ended before the inspected source duration; truncated audio was rejected.",
-      );
+    const statedSeconds = probe.statedDurationSeconds;
+    if (
+      statedSeconds != null &&
+      isDecodeCutShort(statedSeconds, asset.durationSeconds, probe.sampleRate)
+    ) {
+      asset.warnings.push(describeIncompleteAudio(statedSeconds, asset.durationSeconds));
     }
 
     asset.sourceFormat = "ffmpeg-wav";
     asset.decoderMode = "ffmpeg-wasm";
     asset.decoderLabel = "Compatibility decoder";
     asset.decoderSummary =
-      "Decoded through local ffmpeg.wasm assets for broader in-browser format support.";
+      "Decoded on this device by the compatibility decoder (ffmpeg).";
     asset.decodeNotes = [
       ...asset.decodeNotes,
-      "Transcoded locally to float WAV before loudness analysis for broader container support.",
+      "Converted to float WAV on this device before measuring.",
     ];
     return { asset, outputBytes: output.byteLength, decodedBytes: footprint.decodedBytes };
   } catch (error) {
@@ -1095,7 +1311,7 @@ async function runDecode(message: Extract<DecoderRequest, { type: "decode" }>) {
     } else if (container === "wav" || container === "aiff") {
       throw new DecodeResourceError(
         "metadata-unavailable",
-        `The ${container.toUpperCase()} header is incomplete or inconsistent, so it cannot be decoded within safe bounds.`,
+        unreadableHeaderMessage(container),
         true,
       );
     }
@@ -1109,7 +1325,7 @@ async function runDecode(message: Extract<DecoderRequest, { type: "decode" }>) {
         type: "progress",
         jobId: message.jobId,
         progress: 0.3,
-        label: "Parsing PCM wave file",
+        label: "Reading WAV file",
       });
       try {
         const preflight = containerMetadata as AudioContainerPreflight;
@@ -1155,7 +1371,7 @@ async function runDecode(message: Extract<DecoderRequest, { type: "decode" }>) {
           ];
         } catch (ffmpegError) {
           if (ffmpegError instanceof DecodeResourceError) {
-            throw ffmpegError;
+            throw describeUnreadableHeader(container, ffmpegError);
           }
           throw new Error(
             `WAV parser failed: ${errorMessage(nativeError, "Unable to parse WAV source.")} Compatibility decode failed: ${errorMessage(ffmpegError, "Unable to decode with ffmpeg.wasm.")}`,
@@ -1167,7 +1383,7 @@ async function runDecode(message: Extract<DecoderRequest, { type: "decode" }>) {
         type: "progress",
         jobId: message.jobId,
         progress: 0.3,
-        label: "Parsing AIFF source",
+        label: "Reading AIFF file",
       });
       try {
         const preflight = containerMetadata as AudioContainerPreflight;
@@ -1213,7 +1429,7 @@ async function runDecode(message: Extract<DecoderRequest, { type: "decode" }>) {
           ];
         } catch (ffmpegError) {
           if (ffmpegError instanceof DecodeResourceError) {
-            throw ffmpegError;
+            throw describeUnreadableHeader(container, ffmpegError);
           }
           throw new Error(
             `AIFF parser failed: ${errorMessage(nativeError, "Unable to parse AIFF source.")} Compatibility decode failed: ${errorMessage(ffmpegError, "Unable to decode with ffmpeg.wasm.")}`,
@@ -1230,7 +1446,9 @@ async function runDecode(message: Extract<DecoderRequest, { type: "decode" }>) {
         deadlineMs,
         controller.signal,
         message.allowCompatibilityDecoder !== false,
-      );
+      ).catch((error) => {
+        throw describeUnreadableHeader(nativeContainerFromName(message.fileName), error);
+      });
       asset = decoded.asset;
       decodedBytes = decoded.decodedBytes;
       outputBytes = decoded.outputBytes;

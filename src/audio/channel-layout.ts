@@ -57,11 +57,16 @@ const SPEAKER_MASK_BITS: Array<[number, ChannelLabel]> = [
  * disagree about which pair gets the sqrt(2) surround weight, guessing one for
  * both made an 8-channel file read 1.5 LU hotter through the wrong table. The
  * caller knows its container, so it says.
+ *
+ * Browsers return surround FLAC in WAVE order: a different tone in each channel
+ * came back as FL, FR, FC, LFE, BL, BR, SL, SR from Chromium and Firefox, and 6.1
+ * as FL, FR, FC, LFE, BC, SL, SR. browser-decode.ts refuses a surround codec that a
+ * browser returns in another order. Only AIFF uses "coreaudio".
  */
 export type ChannelOrderConvention = "wave" | "coreaudio";
 
-// Count-only fallbacks, used when the container carries no speaker map (AIFF,
-// the browser decode route, and any WAVE with a plain 16-byte `fmt ` chunk).
+// Count-only fallbacks, used when no speaker map is available (AIFF, the browser
+// decode route, and any WAVE with a plain 16-byte `fmt ` chunk).
 // Where a mask equivalent exists, these MUST resolve to the same loudness
 // weighting, or the same PCM measures differently depending on whether a
 // dwChannelMask happened to be present.
@@ -88,6 +93,7 @@ const FALLBACK_LAYOUTS: Record<number, ChannelLabel[]> = {
 
 // Arities where the WAVE interleave differs from the table above.
 const WAVE_FALLBACK_OVERRIDES: Record<number, ChannelLabel[]> = {
+  7: ["L", "R", "C", "LFE", "Cs", "Ls", "Rs"],
   8: ["L", "R", "C", "LFE", "Lb", "Rb", "Ls", "Rs"],
 };
 
@@ -154,9 +160,9 @@ export function deriveChannelLayout(
   channelCount: number,
   speakerMask?: number | null,
   // Only consulted when there is no usable mask. Defaults to the CoreAudio/MPEG
-  // interleave, which is what AIFF and the browser decode route produce; WAVE
-  // passes "wave" so a maskless 7.1 file is weighted the same way the 0x63F mask
-  // path weights it.
+  // interleave, which is what AIFF uses. WAVE and the browser decode route pass
+  // "wave", so a maskless 7.1 file is weighted the same way the 0x63F mask path
+  // weights it.
   order: ChannelOrderConvention = "coreaudio",
 ): ChannelLayout {
   if (speakerMask != null && speakerMask > 0) {
@@ -218,7 +224,7 @@ export function describeLayoutRisk(layout: ChannelLayout) {
   // flags the position guess. Quad-style masks (e.g. 0x33) keep true rears and get
   // no note.
   if (layout.speakerMask != null && maskHasAmbiguousBackChannels(layout.speakerMask)) {
-    return "WAVE back-left/right speaker bits were interpreted as ~110 degree surround channels (Ls/Rs) because the speaker mask pairs them with a front center but declares no dedicated side channels (the ITU 5.1 convention); confirm this matches the source layout.";
+    return "This file labels its surround channels as back left and back right. TruePeak treated them as the 5.1 surrounds (Ls/Rs), because the file has no side channels. Check that this matches your mix.";
   }
 
   return null;

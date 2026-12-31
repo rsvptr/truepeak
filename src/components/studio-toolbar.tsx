@@ -24,8 +24,8 @@ import {
   Trash2,
 } from "lucide-react";
 import { formatDuration } from "@/lib/format";
-import type { BatchProgress } from "@/lib/session-selectors";
 import { cn } from "@/lib/utils";
+import { useExitPresence } from "@/hooks/use-exit-presence";
 import { useBackgroundInert } from "@/hooks/use-modal-focus";
 import { useMediaQuery } from "@/hooks/use-media-query";
 import { useOverlayHistoryEntry } from "@/hooks/use-overlay-history";
@@ -37,13 +37,15 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
 
-export type BatchProgressSummary = BatchProgress;
 
 // Minimum vertical room (px) the More menu needs before we flip it to open
 // upward instead of downward on short viewports.
 const MENU_MIN_COMFORTABLE_HEIGHT = 200;
 const MENU_VIEWPORT_MARGIN = 16;
 const MENU_TRIGGER_GAP = 10;
+// One quiet, left-aligned style for every item, so the list can be scanned and
+// no item is louder than another. Only Clear session is coloured.
+const MENU_ITEM_CLASS = "h-10 justify-start rounded-[14px] text-sm text-[var(--ink)]";
 
 export const StudioToolbar = memo(function StudioToolbar() {
   const {
@@ -76,9 +78,9 @@ export const StudioToolbar = memo(function StudioToolbar() {
   const completedCount = completedJobs.length;
   const finishedCount = queueCounts.complete + queueCounts.issues;
   const jobsCount = jobs.length;
-  const sessionSummary =
-    `${jobsCount} file${jobsCount === 1 ? "" : "s"} in this session, ${activeCount} in progress, ${completedCount} ready to review.` +
-    (parallelLimit && parallelLimit > 1 ? ` Runs up to ${parallelLimit} files at once.` : "");
+  const sessionSummary = activeCount
+    ? `${activeCount} in progress${parallelLimit && parallelLimit > 1 ? `, up to ${parallelLimit} at once` : ""}.`
+    : `${completedCount} of ${jobsCount} file${jobsCount === 1 ? "" : "s"} measured.`;
   const [menuOpen, setMenuOpen] = useState(false);
   const dismissMenu = useCallback(() => setMenuOpen(false), []);
   const { closeHistoryEntry, openHistoryEntry } = useOverlayHistoryEntry(
@@ -90,6 +92,8 @@ export const StudioToolbar = memo(function StudioToolbar() {
   // Hydration-safe (MOB-15): reads matchMedia during render, so the menu
   // never briefly believes it is the anchored dropdown on a phone.
   const isCompactMenu = useMediaQuery("(max-width: 39.999rem)");
+  // The sheet stays mounted for its exit transition, like the other sheets.
+  const sheet = useExitPresence(menuOpen && isCompactMenu);
   const [menuPlacement, setMenuPlacement] = useState<"below" | "above">("below");
   const [menuMaxHeight, setMenuMaxHeight] = useState<number | null>(null);
   const menuId = useId();
@@ -316,7 +320,7 @@ export const StudioToolbar = memo(function StudioToolbar() {
   };
 
   const menuItems = (
-    <div className="grid gap-2">
+    <div className="grid gap-1">
       {exportHint ? <span id={hintIds.export} hidden>{exportHint}</span> : null}
       {historyHint ? <span id={hintIds.history} hidden>{historyHint}</span> : null}
       {finishedHint ? <span id={hintIds.finished} hidden>{finishedHint}</span> : null}
@@ -327,36 +331,36 @@ export const StudioToolbar = memo(function StudioToolbar() {
         role="menuitem"
         type="button"
         size="sm"
-        variant="secondary"
-        className="md:hidden"
+        variant="ghost"
+        className={cn(MENU_ITEM_CLASS, "md:hidden")}
         onClick={() => runMenuAction(completedCount > 0, onExportCsv)}
         aria-disabled={!completedCount}
         aria-describedby={exportHint ? hintIds.export : undefined}
       >
         <Download className="h-4 w-4" />
-        CSV
+        Export CSV
       </Button>
       <Button
         data-menu-item="true"
         role="menuitem"
         type="button"
         size="sm"
-        variant="secondary"
-        className="md:hidden"
+        variant="ghost"
+        className={cn(MENU_ITEM_CLASS, "md:hidden")}
         onClick={() => runMenuAction(completedCount > 0, onExportJson)}
         aria-disabled={!completedCount}
         aria-describedby={exportHint ? hintIds.export : undefined}
       >
         <Download className="h-4 w-4" />
-        JSON
+        Export JSON
       </Button>
       <Button
         data-menu-item="true"
         role="menuitem"
         type="button"
         size="sm"
-        variant="secondary"
-        className="md:hidden"
+        variant="ghost"
+        className={cn(MENU_ITEM_CLASS, "md:hidden")}
         onClick={() => runMenuAction(completedCount > 0, onExportMarkdown)}
         aria-disabled={!completedCount}
         aria-describedby={exportHint ? hintIds.export : undefined}
@@ -369,7 +373,8 @@ export const StudioToolbar = memo(function StudioToolbar() {
         role="menuitem"
         type="button"
         size="sm"
-        variant="secondary"
+        variant="ghost"
+        className={MENU_ITEM_CLASS}
         onClick={() => runMenuAction(completedCount > 0, onExportSession)}
         aria-disabled={!completedCount}
         aria-describedby={exportHint ? hintIds.export : undefined}
@@ -382,18 +387,20 @@ export const StudioToolbar = memo(function StudioToolbar() {
         role="menuitem"
         type="button"
         size="sm"
-        variant="secondary"
+        variant="ghost"
+        className={MENU_ITEM_CLASS}
         onClick={() => runMenuAction(true, onOpenSession)}
       >
         <FolderOpen className="h-4 w-4" />
-        Open session
+        Open session file
       </Button>
       <Button
         data-menu-item="true"
         role="menuitem"
         type="button"
         size="sm"
-        variant={historyEnabled ? "secondary" : "primary"}
+        variant="ghost"
+        className={MENU_ITEM_CLASS}
         onClick={() => runMenuAction(true, onToggleHistory)}
       >
         <History className="h-4 w-4" />
@@ -404,7 +411,8 @@ export const StudioToolbar = memo(function StudioToolbar() {
         role="menuitem"
         type="button"
         size="sm"
-        variant="secondary"
+        variant="ghost"
+        className={MENU_ITEM_CLASS}
         onClick={() => runMenuAction(historyEnabled, onOpenHistory)}
         aria-disabled={!historyEnabled}
         aria-describedby={historyHint ? hintIds.history : undefined}
@@ -417,8 +425,8 @@ export const StudioToolbar = memo(function StudioToolbar() {
         role="menuitem"
         type="button"
         size="sm"
-        variant="secondary"
-        className="sm:hidden"
+        variant="ghost"
+        className={cn(MENU_ITEM_CLASS, "sm:hidden")}
         onClick={() => runMenuAction(true, toggleTheme)}
       >
         <SunMoon className="h-4 w-4" />
@@ -429,7 +437,8 @@ export const StudioToolbar = memo(function StudioToolbar() {
         role="menuitem"
         type="button"
         size="sm"
-        variant="secondary"
+        variant="ghost"
+        className={MENU_ITEM_CLASS}
         onClick={() => runMenuAction(finishedCount > 0, onClearFinished)}
         aria-disabled={!finishedCount}
         aria-describedby={finishedHint ? hintIds.finished : undefined}
@@ -442,7 +451,8 @@ export const StudioToolbar = memo(function StudioToolbar() {
         role="menuitem"
         type="button"
         size="sm"
-        variant="secondary"
+        variant="ghost"
+        className={MENU_ITEM_CLASS}
         onClick={() => runMenuAction(activeCount > 0, onCancelActive)}
         aria-disabled={!activeCount}
         aria-describedby={activeHint ? hintIds.active : undefined}
@@ -455,7 +465,8 @@ export const StudioToolbar = memo(function StudioToolbar() {
         role="menuitem"
         type="button"
         size="sm"
-        variant="danger"
+        variant="ghost"
+        className={cn(MENU_ITEM_CLASS, "text-[var(--danger)] hover:text-[var(--danger)]")}
         onClick={() => runMenuAction(jobsCount > 0, onClearSession)}
         aria-disabled={!jobsCount}
         aria-describedby={sessionHint ? hintIds.session : undefined}
@@ -473,8 +484,8 @@ export const StudioToolbar = memo(function StudioToolbar() {
     >
       <Card className="relative border-[var(--line)]/65 bg-[var(--surface-0)] px-2 py-2 shadow-[0_14px_34px_rgba(0,0,0,0.14)] sm:px-5 sm:py-4">
         <div className="flex flex-row items-center justify-between gap-2 sm:flex-col sm:items-stretch sm:gap-4 xl:flex-row xl:items-center xl:justify-between">
-          <div className="flex min-w-0 flex-1 items-center gap-2 sm:block sm:flex-none xl:flex-1">
-            <div className="flex shrink-0 items-center gap-2 sm:flex-wrap">
+          <div className="flex min-w-0 flex-1 items-center gap-2 sm:flex-none sm:flex-wrap sm:gap-x-4 sm:gap-y-0 xl:flex-1">
+            <div className="flex shrink-0 items-center gap-2 sm:basis-full sm:flex-wrap">
               <Button type="button" size="sm" variant="ghost" onClick={onGoHome} aria-label="Home">
                 <ArrowLeft className="h-4 w-4" />
                 <span className="sr-only sm:not-sr-only">Home</span>
@@ -484,17 +495,20 @@ export const StudioToolbar = memo(function StudioToolbar() {
                   on phones so the sticky bar stays Home/status/Add/More. */}
               <TruePeakLogo size="sm" subtitle="Review session" className="hidden sm:inline-flex" />
               {/* Badge chips are context, not controls, so drop them on phones
-                  to keep the sticky toolbar a thin strip above the queue. */}
-              <Badge className="hidden md:inline-flex">{currentModeLabel}</Badge>
-              <Badge className="hidden border-[var(--line)]/80 bg-[var(--surface-1)]/70 text-[var(--muted)] md:inline-flex">
-                {uiMode === "simple" ? "Simple view" : "Advanced view"}
-              </Badge>
-              <Badge className="hidden border-[var(--line)]/80 bg-[var(--surface-1)]/70 text-[var(--muted)] md:inline-flex">
-                {decodeLabel} decode
-              </Badge>
+                  to keep the sticky toolbar a thin strip above the queue. One
+                  group, so they wrap to the next line together. */}
+              <div className="hidden flex-wrap items-center gap-2 md:flex">
+                <Badge>{currentModeLabel}</Badge>
+                <Badge className="border-[var(--line)]/80 bg-[var(--surface-1)]/70 text-[var(--muted)]">
+                  {uiMode === "simple" ? "Simple view" : "Advanced view"}
+                </Badge>
+                <Badge className="border-[var(--line)]/80 bg-[var(--surface-1)]/70 text-[var(--muted)]">
+                  {decodeLabel} decode
+                </Badge>
+              </div>
             </div>
             <div
-              className="min-w-0 flex-1 truncate text-xs leading-5 text-[var(--muted)] sm:mt-3 sm:text-sm sm:leading-6"
+              className="min-w-0 flex-1 truncate text-xs leading-5 text-[var(--muted)] sm:mt-3 sm:flex-initial sm:whitespace-normal sm:text-sm sm:leading-6"
               title={sessionSummary}
             >
               <span className="sm:hidden">
@@ -503,7 +517,7 @@ export const StudioToolbar = memo(function StudioToolbar() {
               <span className="hidden sm:inline">{sessionSummary}</span>
             </div>
             {batchProgress ? (
-              <div className="mt-2 hidden items-center gap-3 sm:flex">
+              <div className="hidden items-center gap-3 sm:mt-3 sm:flex sm:flex-[1_1_16rem]">
                 <div className="min-w-0 max-w-[420px] flex-1">
                   <Progress value={batchProgress.percent} label="Batch progress" />
                 </div>
@@ -523,15 +537,16 @@ export const StudioToolbar = memo(function StudioToolbar() {
               <Plus className="h-4 w-4" />
               <span className="sr-only sm:not-sr-only">Add files</span>
             </Button>
-            <Button type="button" size="sm" variant="secondary" onClick={onExportCsv} disabled={!completedCount} className="hidden md:inline-flex">
+            <Button type="button" size="sm" variant="secondary" onClick={() => completedCount > 0 && onExportCsv()} aria-disabled={!completedCount} className="hidden md:inline-flex">
               <Download className="h-4 w-4" />
-              CSV
+              {/* The word shows only where it does not wrap the sticky bar. */}
+              <span><span className="sr-only 2xl:not-sr-only">Export </span>CSV</span>
             </Button>
-            <Button type="button" size="sm" variant="secondary" onClick={onExportJson} disabled={!completedCount} className="hidden md:inline-flex">
+            <Button type="button" size="sm" variant="secondary" onClick={() => completedCount > 0 && onExportJson()} aria-disabled={!completedCount} className="hidden md:inline-flex">
               <Download className="h-4 w-4" />
-              JSON
+              <span><span className="sr-only 2xl:not-sr-only">Export </span>JSON</span>
             </Button>
-            <Button type="button" size="sm" variant="secondary" onClick={onExportMarkdown} disabled={!completedCount} className="hidden md:inline-flex">
+            <Button type="button" size="sm" variant="secondary" onClick={() => completedCount > 0 && onExportMarkdown()} aria-disabled={!completedCount} className="hidden md:inline-flex">
               <FileText className="h-4 w-4" />
               Export report
             </Button>
@@ -563,45 +578,50 @@ export const StudioToolbar = memo(function StudioToolbar() {
                 <MoreHorizontal className="h-4 w-4" />
                 <span className="sr-only sm:not-sr-only">More</span>
               </Button>
-              {menuOpen ? (
-                isCompactMenu ? (
-                  // display:contents keeps this purely a ref anchor for
-                  // useBackgroundInert -- both children are position:fixed,
-                  // so it must not introduce a box that could affect layout
-                  // or become a fixed-position containing block itself.
-                  <div ref={compactMenuContainerRef} className="contents">
-                    <div
-                      className="tp-fade-in fixed inset-0 z-40 touch-none overscroll-contain bg-black/45"
-                      aria-hidden="true"
-                      onClick={() => closeMenu()}
-                    />
-                    <div
-                      ref={menuRef}
-                      id={menuId}
-                      role="menu"
-                      aria-label="Session actions"
-                      onKeyDown={handleMenuKeyDown}
-                      className="tp-drawer-in fixed inset-x-0 bottom-0 z-40 max-h-[calc(100dvh_-_4rem)] overflow-y-auto overscroll-contain rounded-t-[22px] border border-[var(--line)] bg-[var(--surface-1)] p-3 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-[var(--shadow-elevated)]"
-                    >
-                      {menuItems}
-                    </div>
-                  </div>
-                ) : (
+              {isCompactMenu && sheet.mounted ? (
+                // display:contents keeps this purely a ref anchor for
+                // useBackgroundInert -- both children are position:fixed,
+                // so it must not introduce a box that could affect layout
+                // or become a fixed-position containing block itself.
+                <div ref={compactMenuContainerRef} className="contents">
+                  <div
+                    className={cn(
+                      sheet.exiting ? "tp-fade-out pointer-events-none" : "tp-fade-in",
+                      "fixed inset-0 z-40 touch-none overscroll-contain bg-black/45",
+                    )}
+                    aria-hidden="true"
+                    onClick={() => closeMenu()}
+                  />
                   <div
                     ref={menuRef}
                     id={menuId}
                     role="menu"
                     aria-label="Session actions"
+                    inert={sheet.exiting}
                     onKeyDown={handleMenuKeyDown}
-                    style={menuMaxHeight != null ? { maxHeight: `${menuMaxHeight}px` } : undefined}
                     className={cn(
-                      "absolute right-0 z-40 w-[280px] max-w-[calc(100vw_-_2rem)] max-h-[calc(100dvh_-_8rem)] overflow-y-auto overscroll-contain rounded-[22px] border border-[var(--line)] bg-[var(--surface-1)] p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] shadow-[var(--shadow-elevated)]",
-                      menuPlacement === "above" ? "bottom-[calc(100%+0.6rem)]" : "top-[calc(100%+0.6rem)]",
+                      sheet.exiting ? "tp-drawer-out pointer-events-none" : "tp-drawer-in",
+                      "fixed inset-x-0 bottom-0 z-40 max-h-[calc(100dvh_-_4rem)] overflow-y-auto overscroll-contain rounded-t-[22px] border border-[var(--line)] bg-[var(--surface-1)] p-3 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-[var(--shadow-elevated)]",
                     )}
                   >
                     {menuItems}
                   </div>
-                )
+                </div>
+              ) : menuOpen && !isCompactMenu ? (
+                <div
+                  ref={menuRef}
+                  id={menuId}
+                  role="menu"
+                  aria-label="Session actions"
+                  onKeyDown={handleMenuKeyDown}
+                  style={menuMaxHeight != null ? { maxHeight: `${menuMaxHeight}px` } : undefined}
+                  className={cn(
+                    "absolute right-0 z-40 w-[280px] max-w-[calc(100vw_-_2rem)] max-h-[calc(100dvh_-_8rem)] overflow-y-auto overscroll-contain rounded-[22px] border border-[var(--line)] bg-[var(--surface-1)] p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] shadow-[var(--shadow-elevated)]",
+                    menuPlacement === "above" ? "bottom-[calc(100%+0.6rem)]" : "top-[calc(100%+0.6rem)]",
+                  )}
+                >
+                  {menuItems}
+                </div>
               ) : null}
             </div>
           </div>

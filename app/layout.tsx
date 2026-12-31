@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { IBM_Plex_Mono, Space_Grotesk } from "next/font/google";
 import { Telemetry } from "@/components/telemetry";
+import { TELEMETRY_ENABLED } from "@/lib/telemetry-enabled";
 import { THEME_COLOR } from "@/lib/theme-color";
 import "./globals.css";
 
@@ -17,35 +18,32 @@ const mono = IBM_Plex_Mono({
   preload: false,
 });
 
-// Telemetry defaults to off. A deployment operator must both deploy on Vercel
-// and explicitly opt in with NEXT_PUBLIC_ENABLE_TELEMETRY=1; without that flag,
-// no Analytics or Speed Insights script loads, hosted or not.
-const enableVercelInsights =
-  process.env.VERCEL === "1" && process.env.NEXT_PUBLIC_ENABLE_TELEMETRY === "1";
-
 const APP_DESCRIPTION =
-  "Loudness and true peak analysis in your browser, for mastering, delivery checks, and quick file review.";
+  "Measure LUFS, loudness range, and true peak for music, podcasts, and broadcast audio. Compare files with a delivery target. Nothing is uploaded.";
 
 // Forks and self-hosted deployments should get OG/canonical URLs that point at
 // their own origin, not the original author's. Prefer an explicit site URL,
-// fall back to Vercel's auto-injected deployment URL (unprefixed on purpose:
-// it is read at build/request time on the server, never shipped to the
-// client), and only fall back to the canonical deployment as a last resort.
+// fall back to the project's production domain, which Vercel provides at build
+// time, and only fall back to the canonical deployment as a last resort. Not
+// VERCEL_URL: that names one deployment, and with deployment protection on it
+// answers link previews with a login page.
 const SITE_URL =
   process.env.NEXT_PUBLIC_SITE_URL ??
-  (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : undefined) ??
+  (process.env.VERCEL_PROJECT_PRODUCTION_URL
+    ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+    : undefined) ??
   "https://true-peak.vercel.app";
 
 export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL),
-  title: "TruePeak",
+  title: "TruePeak: check LUFS and true peak in your browser",
   description: APP_DESCRIPTION,
   applicationName: "TruePeak",
   category: "music",
   keywords: ["TruePeak", "LUFS", "loudness", "true peak", "R128", "audio analysis", "mastering"],
   manifest: "/manifest.webmanifest",
   openGraph: {
-    title: "TruePeak",
+    title: "TruePeak: check LUFS and true peak in your browser",
     description: APP_DESCRIPTION,
     url: "/",
     siteName: "TruePeak",
@@ -53,7 +51,7 @@ export const metadata: Metadata = {
   },
   twitter: {
     card: "summary_large_image",
-    title: "TruePeak",
+    title: "TruePeak: check LUFS and true peak in your browser",
     description: APP_DESCRIPTION,
   },
 };
@@ -94,7 +92,7 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
           }}
         />
         {children}
-        {enableVercelInsights ? <Telemetry /> : null}
+        {TELEMETRY_ENABLED ? <Telemetry /> : null}
       </body>
     </html>
   );

@@ -9,6 +9,7 @@
   color-scheme: dark;
   --ink: #eef7f5;
   --muted: #a2b9b5;
+  --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23a2b9b5' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
   --surface-0: #071110;
   --surface-1: #0c1918;
   --surface-2: #112422;
@@ -66,7 +67,6 @@
   --hero-glow-a: rgb(55 210 190 / 0.08);
   --hero-glow-b: rgb(247 183 86 / 0.04);
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
-  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 }
 
@@ -74,6 +74,7 @@
   color-scheme: light;
   --ink: #0b1f1c;
   --muted: #4a645f;
+  --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%234a645f' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
   --surface-0: #ffffff;
   --surface-1: #f3f8f6;
   --surface-2: #e8f1ee;
@@ -140,8 +141,11 @@ html {
      top, i.e. underneath the toolbar, which fails WCAG 2.2 SC 2.4.11 on
      backwards keyboard navigation and on any scrollIntoView. --tp-toolbar-height
      is published by StudioToolbar from a ResizeObserver; the literal covers the
-     first paint and every screen where the toolbar is not mounted. */
-  scroll-padding-top: calc(var(--tp-toolbar-height, 7rem) + 1rem);
+     first paint and every screen where the toolbar is not mounted. The notices
+     below the toolbar publish the other two heights (workspace-notices.tsx). */
+  scroll-padding-top: calc(
+    var(--tp-toolbar-height, 7rem) + var(--tp-notice-height, 0px) + var(--tp-confirmation-height, 0px) + 1rem
+  );
 }
 
 body {
@@ -165,6 +169,38 @@ select option,
 select optgroup {
   background-color: var(--surface-1);
   color: var(--ink);
+}
+
+/* One look for a closed select in every browser: Safari draws a grey box over
+   the page's own border and fill. The rule is outside the Tailwind layers, so its
+   end padding, which keeps the text clear of the arrow, applies to all of them. */
+select {
+  appearance: none;
+  padding-inline-end: 2.25rem;
+  background-image: var(--select-arrow);
+  background-repeat: no-repeat;
+  background-position: right 0.75rem center;
+  background-size: 1rem;
+}
+
+/* The browser's own arrow follows the system colors; an image cannot. */
+@media (forced-colors: active) {
+  select {
+    appearance: auto;
+    background-image: none;
+  }
+}
+
+/* A shade at the edge that more content lies behind. It is painted on the box and
+   covered by the content's own background once that edge is reached. */
+.tp-scroll-cue {
+  background:
+    linear-gradient(to right, var(--surface-1) 50%, transparent) left / 2.5rem 100% no-repeat local,
+    linear-gradient(to left, var(--surface-1) 50%, transparent) right / 2.5rem 100% no-repeat local,
+    linear-gradient(to right, var(--control-line), transparent) left / 1rem 100% no-repeat,
+    linear-gradient(to left, var(--control-line), transparent) right / 1rem 100% no-repeat,
+    var(--surface-1);
+  background-clip: padding-box;
 }
 
 input::placeholder {
@@ -193,8 +229,12 @@ summary,
   max-width: 100%;
 }
 
-.u-legend {
-  color: var(--muted);
+/* The target or the true peak limit on a timeline chart. */
+.tp-chart-reference {
+  position: absolute;
+  inset-inline: 0;
+  border-top: 2px dashed var(--ink);
+  opacity: 0.75;
 }
 
 /* uPlot's cursor overlay swallows touch events for drag-select zoom, which
@@ -226,121 +266,89 @@ summary,
   }
 }
 
-@keyframes tp-sheet-up {
-  from {
-    transform: translate3d(0, 100%, 0);
-  }
-
-  to {
-    transform: translate3d(0, 0, 0);
-  }
-}
-
-@keyframes tp-drawer-left {
-  from {
-    transform: translate3d(100%, 0, 0);
-  }
-
-  to {
-    transform: translate3d(0, 0, 0);
-  }
-}
-
-@keyframes tp-scale-in {
-  from {
-    opacity: 0;
-    transform: translate3d(0, 10px, 0) scale(0.985);
-  }
-
-  to {
-    opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
-  }
-}
-
-/* Exits retrace the entry path, faster than the entry (the system is
-   responding, not the user deciding). */
-@keyframes tp-fade-out {
-  from {
-    opacity: 1;
-  }
-
-  to {
-    opacity: 0;
-  }
-}
-
-@keyframes tp-sheet-down {
-  from {
-    transform: translate3d(0, 0, 0);
-  }
-
-  to {
-    transform: translate3d(0, 100%, 0);
-  }
-}
-
-@keyframes tp-drawer-right {
-  from {
-    transform: translate3d(0, 0, 0);
-  }
-
-  to {
-    transform: translate3d(100%, 0, 0);
-  }
-}
-
-@keyframes tp-scale-out {
-  from {
-    opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
-  }
-
-  to {
-    opacity: 0;
-    transform: translate3d(0, 10px, 0) scale(0.985);
-  }
-}
-
-.tp-enter {
-  animation: tp-fade-up 300ms var(--ease-out) backwards;
-}
-
 .tp-enter-soft {
   animation: tp-fade-up 280ms var(--ease-out) backwards;
 }
 
+/* Overlays use transitions, not keyframes: closing one while it is still
+   opening (or the other way round) turns it back from where it is. The
+   @starting-style rules are the entrances; a browser without them shows the
+   overlay at once. Exits retrace the entry path, faster than the entry (the
+   system is responding, not the user deciding). */
 .tp-fade-in {
-  animation: tp-fade-in 220ms var(--ease-out) backwards;
+  transition: opacity 220ms var(--ease-out);
+}
+
+.tp-notice-in {
+  transition:
+    opacity 220ms var(--ease-out),
+    transform 220ms var(--ease-out);
 }
 
 .tp-dialog-in {
-  animation: tp-scale-in 260ms var(--ease-out) backwards;
+  transition:
+    opacity 260ms var(--ease-out),
+    transform 260ms var(--ease-out);
 }
 
 /* Drawers slide in from the edge they are anchored to: the bottom below lg
    (sheet and full-height modes are both bottom-aligned), the right edge from
-   lg up. The lg override sits just before the reduced-motion block. */
+   lg up. */
 .tp-drawer-in {
-  animation: tp-sheet-up 300ms var(--ease-drawer) backwards;
+  transition: transform 300ms var(--ease-drawer);
 }
 
-/* Exit counterparts: DrawerPanel and ConfirmDialog stay mounted until the
-   panel's animationend, so these must always run (never animation: none). */
+/* A notice that leaves while it is still rising finishes the rise. */
 .tp-fade-out {
-  animation: tp-fade-out 200ms var(--ease-out) both;
+  opacity: 0;
+  transition:
+    opacity 200ms var(--ease-out),
+    transform 200ms var(--ease-out);
 }
 
 .tp-dialog-out {
-  animation: tp-scale-out 200ms var(--ease-out) both;
+  opacity: 0;
+  transform: translate3d(0, 10px, 0) scale(0.985);
+  transition:
+    opacity 200ms var(--ease-out),
+    transform 200ms var(--ease-out);
 }
 
 .tp-drawer-out {
-  animation: tp-sheet-down 200ms var(--ease-out) both;
+  transform: translate3d(0, 100%, 0);
+  transition: transform 200ms var(--ease-out);
 }
 
-.tp-notice-in {
-  animation: tp-fade-up 220ms var(--ease-out) backwards;
+@starting-style {
+  .tp-fade-in {
+    opacity: 0;
+  }
+
+  .tp-notice-in {
+    opacity: 0;
+    transform: translate3d(0, 16px, 0);
+  }
+
+  .tp-dialog-in {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.985);
+  }
+
+  .tp-drawer-in {
+    transform: translate3d(0, 100%, 0);
+  }
+}
+
+@media (min-width: 64rem) {
+  .tp-drawer-out {
+    transform: translate3d(100%, 0, 0);
+  }
+
+  @starting-style {
+    .tp-drawer-in {
+      transform: translate3d(100%, 0, 0);
+    }
+  }
 }
 
 .tp-selected-row {
@@ -432,7 +440,7 @@ summary,
   }
 
   /* The rule above only covers form controls. Actionable links and
-     disclosure triggers (e.g. "Open Reference", "Failure details") are just
+     disclosure triggers (e.g. "Open Reference", "Technical details") are just
      as tappable and need the same floor. Padding — not a larger font — does
      the work, since it also helps plain inline anchors whose display mode
      means min-height alone is ignored. */
@@ -448,16 +456,6 @@ summary,
   summary {
     min-height: 44px;
     padding-block: 0.5rem;
-  }
-}
-
-@media (min-width: 64rem) {
-  .tp-drawer-in {
-    animation-name: tp-drawer-left;
-  }
-
-  .tp-drawer-out {
-    animation-name: tp-drawer-right;
   }
 }
 
@@ -501,18 +499,30 @@ html[data-boot-screen="session"]
 /* Reduced motion keeps the fades and drops the movement; spinners and pulses
    keep running. */
 @media (prefers-reduced-motion: reduce) {
-  .tp-enter,
-  .tp-enter-soft,
-  .tp-notice-in,
-  .tp-dialog-in,
-  .tp-drawer-in {
+  .tp-enter-soft {
     animation: tp-fade-in 150ms ease-out backwards;
   }
 
-  /* A real (short) fade rather than none, so animationend still unmounts. */
+  .tp-notice-in,
+  .tp-dialog-in,
+  .tp-drawer-in {
+    transition: opacity 150ms ease-out;
+  }
+
   .tp-fade-out,
   .tp-dialog-out,
   .tp-drawer-out {
-    animation: tp-fade-out 120ms ease-out both;
+    opacity: 0;
+    transform: none;
+    transition: opacity 120ms ease-out;
+  }
+
+  @starting-style {
+    .tp-notice-in,
+    .tp-dialog-in,
+    .tp-drawer-in {
+      opacity: 0;
+      transform: none;
+    }
   }
 }

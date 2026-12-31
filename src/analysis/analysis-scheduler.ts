@@ -227,6 +227,7 @@ export class AnalysisScheduler {
           mimeType,
           plan.kind === "known",
           plan.kind === "known" && plan.trustedNative,
+          plan.kind === "known" ? plan.sourceMetadata : null,
         );
         const admission = planLaneAdmission({
           fileSizeBytes: file.size,
@@ -278,7 +279,6 @@ export class AnalysisScheduler {
         jobId: job.id,
         runToken,
         reservation: {
-          plannedPeakBytes: reservationPeakBytes,
           peakBytes: reservationPeakBytes,
           exclusive,
           released: false,

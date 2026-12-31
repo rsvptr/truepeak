@@ -1,7 +1,7 @@
 "use client";
 
 import type { FormEvent, Ref } from "react";
-import { AlertTriangle, BookOpen, ExternalLink, Info, RotateCcw } from "lucide-react";
+import { AlertTriangle, BookOpen, ExternalLink, RotateCcw } from "lucide-react";
 import {
   CUSTOM_PRESET_ID,
   GAIN_POLICIES,
@@ -19,7 +19,6 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   PLAYBACK_REFERENCE_DETAIL,
-  PLAYBACK_REFERENCE_NOTE,
   formatTargetDbtp,
   formatTargetLufs,
   isPlaybackReference,
@@ -30,7 +29,7 @@ import { cn } from "@/lib/utils";
 import type { TargetPreset } from "@/types/audio";
 
 const CUSTOM_DESCRIPTION =
-  "Use this when you already know the loudness target and true peak limit you need: a client, label, or distributor spec the preset library does not cover.";
+  "For a client, label, or distributor spec that isn't in the list.";
 
 /**
  * Id of the detail pane's `<form>`. The drawer footer's Apply button lives
@@ -262,13 +261,12 @@ export function PresetDetailPane({
           {preset && draftIsModified ? (
             <Button type="button" size="sm" variant="ghost" onClick={onResetToPublished}>
               <RotateCcw className="h-4 w-4" aria-hidden="true" />
-              Reset to published
+              Reset tolerance
             </Button>
           ) : null}
         </div>
         <div className="flex flex-wrap gap-1.5">
           <Badge className={provenanceToneClass(evidence)}>{provenanceLabel(evidence)}</Badge>
-          {playback ? <Badge className="tone-warning">Not a delivery spec</Badge> : null}
           {preset && draftIsModified ? <Badge className="tone-warning">Modified</Badge> : null}
         </div>
         <p className="text-sm leading-6 text-[var(--ink)]/85">
@@ -281,15 +279,7 @@ export function PresetDetailPane({
         <div className="flex gap-3 rounded-2xl border tone-warning px-4 py-3">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
           <div className="text-sm leading-6">
-            <span className="font-semibold">{PLAYBACK_REFERENCE_NOTE}.</span> {PLAYBACK_REFERENCE_DETAIL}
-          </div>
-        </div>
-      ) : null}
-      {effectivePolicy === "loudness-first" ? (
-        <div className="flex gap-3 rounded-2xl border tone-info px-4 py-3">
-          <Info className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-          <div className="text-sm leading-6">
-            This target reaches loudness first, so the projected true peak may exceed the limit.
+            {PLAYBACK_REFERENCE_DETAIL}
           </div>
         </div>
       ) : null}

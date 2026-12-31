@@ -211,6 +211,13 @@ export function validateDecodeProbeMetadata(
     );
   }
 
+  const statedDurationSeconds = candidate.statedDurationSeconds == null
+    ? null
+    : finitePositiveNumber(
+        numericField(candidate.statedDurationSeconds),
+        `${label} stated duration`,
+      );
+
   // Headers usually derive the duration as frameCount / sampleRate, and that
   // float round trip can land a hair above the integer count. A half-frame
   // tolerance absorbs the rounding while still rejecting a real shortfall.
@@ -233,6 +240,7 @@ export function validateDecodeProbeMetadata(
     frameCount,
     durationSeconds,
     ...(typeof codecNameValue === "string" ? { codecName: codecNameValue } : {}),
+    ...(statedDurationSeconds != null ? { statedDurationSeconds } : {}),
     decodedBytes: footprint.decodedBytes,
   };
 }

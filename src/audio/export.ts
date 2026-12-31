@@ -1,4 +1,4 @@
-import { getComplianceSummary } from "@/audio/compliance";
+import { describeNextStep, getComplianceSummary, isIncompleteResult } from "@/audio/compliance";
 import {
   allocateTimelinePoints,
   downsampleTimeline,
@@ -13,6 +13,8 @@ import {
 import type {
   AnalysisJob,
   AnalysisProvenance,
+  AnalysisResult,
+  AudioMetadata,
   IntegratedInvalidReason,
   LoudnessMetrics,
 } from "@/types/audio";
@@ -37,6 +39,10 @@ const EXPORT_BASENAME = "truepeak-analysis";
 // (strict parsers reject it) and Markdown does not need one.
 const UTF8_BOM = "\uFEFF";
 const SPREADSHEET_FORMULA_PREFIX = /^[=+\-@\t\r\n]/;
+// Spreadsheets that split a .csv on ";" or a tab start a new cell there, and at a
+// line break. Quoting cannot stop them: to them a quote in the middle of a line is
+// ordinary text, and one at the start of a cell is dropped.
+const SPREADSHEET_FORMULA_AFTER_SEPARATOR = /([;\t\r\n][ "]*)(?=[=+\-@])/g;
 const SAFE_FILENAME_HEADER =
   "Filename (leading apostrophe prevents spreadsheet formulas)";
 const UNVERIFIED_IMPORT_WARNING =
@@ -55,8 +61,11 @@ function csvEscape(cell: string | number | CsvCell) {
   const value = typeof cell === "object" ? cell.value : cell;
   const shouldNeutralize = typeof cell === "object" && cell.neutralizeFormula;
   let serialized = String(value);
-  if (shouldNeutralize && SPREADSHEET_FORMULA_PREFIX.test(serialized)) {
-    serialized = `'${serialized}`;
+  if (shouldNeutralize) {
+    if (SPREADSHEET_FORMULA_PREFIX.test(serialized)) {
+      serialized = `'${serialized}`;
+    }
+    serialized = serialized.replace(SPREADSHEET_FORMULA_AFTER_SEPARATOR, "$1'");
   }
 
   if (
@@ -111,6 +120,19 @@ export function getIntegratedMeasurementPresentation(
   };
 }
 
+/**
+ * The source's own bit depth, or null when it isn't known. Browser and ffmpeg
+ * decodes store the 32-bit float decode buffer when the source header gave no
+ * depth, so 32 from either of those routes says nothing about the source.
+ */
+export function getSourceBitDepth(
+  metadata: Pick<AudioMetadata, "bitDepth" | "decoderMode">,
+): number | null {
+  return metadata.decoderMode === "native-parser" || metadata.bitDepth !== 32
+    ? metadata.bitDepth
+    : null;
+}
+
 function provenanceLabel(provenance: AnalysisProvenance): string {
   switch (provenance.kind) {
     case "unverified-import":
@@ -137,6 +159,12 @@ function lraStatus(metrics: LoudnessMetrics): string {
   return metrics.loudnessRangeUnstable === false ? "Stable duration" : "Legacy/unspecified";
 }
 
+function complianceLabel(result: AnalysisResult): string | null {
+  return result.target && isIncompleteResult(result)
+    ? "Incomplete"
+    : getComplianceSummary(result)?.label ?? null;
+}
+
 function exportMeasurement(value: number | null | undefined): number | null {
   return value == null ? null : roundToMeasurementPrecision(value);
 }
@@ -160,7 +188,10 @@ function csvPeak(value: number | null | undefined): string {
 // Collapse line/control characters and encode every Markdown-active punctuation
 // character. This is intentionally stricter than needed for ordinary prose so
 // imported filenames/labels cannot create headings, links, images, HTML, or
-// additional list items in a permissive downstream renderer.
+// additional list items in a permissive downstream renderer. The colon before
+// "//" is encoded because renderers turn a bare http://… into a link even when
+// the rest is escaped. An email address can still become a mailto: link on
+// GitHub, which detects those after decoding entities.
 function markdownEscape(value: string): string {
   const flattened = value
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, " ")
@@ -172,7 +203,8 @@ function markdownEscape(value: string): string {
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
-    .replace(/([\\`*_{}\[\]()#+.!|~\-])/g, "\\$1");
+    .replace(/([\\`*_{}\[\]()#+.!|~\-])/g, "\\$1")
+    .replaceAll("://", "&#58;//");
 }
 
 export function getExportFileName(format: ExportFormat) {
@@ -222,11 +254,11 @@ export function buildCsvExport(jobs: AnalysisJob[]) {
     "Source Job ID",
     "Source Session Digest",
     "Provenance Warning",
+    "Warnings",
   ];
 
   const rows = completed.map((job) => {
     const result = job.result;
-    const compliance = getComplianceSummary(result);
     const integrated = getIntegratedMeasurementPresentation(result.metrics);
     const provenance = resolveAnalysisProvenance(job);
     return [
@@ -237,7 +269,7 @@ export function buildCsvExport(jobs: AnalysisJob[]) {
       csvMeasurement(result.target?.loudnessTargetLufs),
       csvMeasurement(result.target?.toleranceLufs),
       csvMeasurement(result.target?.truePeakCeilingDbtp),
-      csvText(compliance?.label ?? ""),
+      csvText(complianceLabel(result) ?? ""),
       csvText(integrated.status),
       csvText(integrated.invalidReasonLabel ?? ""),
       csvMeasurement(integrated.valueLufs),
@@ -263,6 +295,8 @@ export function buildCsvExport(jobs: AnalysisJob[]) {
       csvText(provenance.sourceJobId ?? ""),
       csvText(provenance.sourceSessionDigest ?? ""),
       csvText(provenanceWarning(provenance)),
+      // The metrics repeat the warnings of the decoder.
+      csvText([...new Set([...result.metadata.warnings, ...result.metrics.warnings])].join(" ")),
     ]
       .map(csvEscape)
       .join(",");
@@ -336,6 +370,7 @@ export function buildJsonExport(jobs: AnalysisJob[]) {
       },
       result: {
         ...result,
+        metadata: { ...result.metadata, bitDepth: getSourceBitDepth(result.metadata) },
         target: result.target
           ? {
               ...result.target,
@@ -394,18 +429,19 @@ export function buildJsonExport(jobs: AnalysisJob[]) {
 
 export function buildMarkdownExport(jobs: AnalysisJob[]) {
   const completed = completedJobs(jobs);
+  const notMeasured = jobs.filter((job) => !job.result);
   const generatedAt = new Date().toISOString();
 
   const sections = completed.map((job) => {
     const result = job.result;
-    const compliance = getComplianceSummary(result);
+    const compliance = complianceLabel(result);
     const integrated = getIntegratedMeasurementPresentation(result.metrics);
     const provenance = resolveAnalysisProvenance(job);
     const targetLine = result.target
-      ? `- Target: ${markdownEscape(result.target.label)} (${formatMeasurementNumber(result.target.loudnessTargetLufs)} LUFS, ceiling ${formatMeasurementNumber(result.target.truePeakCeilingDbtp)} dBTP)`
+      ? `- Target: ${markdownEscape(result.target.label)} (${formatMeasurementNumber(result.target.loudnessTargetLufs)} LUFS ±${formatMeasurementNumber(result.target.toleranceLufs)} LU, true peak limit ${formatMeasurementNumber(result.target.truePeakCeilingDbtp)} dBTP)`
       : "- Target: Measure Only";
     const complianceLine = compliance
-      ? `- Compliance: ${markdownEscape(compliance.label)}`
+      ? `- Compliance: ${markdownEscape(compliance)}`
       : "- Compliance: Not applicable";
     const integratedLine = integrated.valueLufs == null
       ? `- Integrated Loudness: No valid measurement (${markdownEscape(integrated.invalidReasonLabel ?? "invalid")})`
@@ -438,11 +474,14 @@ export function buildMarkdownExport(jobs: AnalysisJob[]) {
       `## ${markdownEscape(job.fileName) || "Untitled analysis"}`,
       `- Status: ${markdownEscape(job.status)}`,
       `- Analysis Mode: ${markdownEscape(result.analysisMode)}`,
+      ...(isIncompleteResult(result)
+        ? [`- **Incomplete file:** ${markdownEscape(describeNextStep(result) ?? "")}`]
+        : []),
       complianceLine,
       targetLine,
       integratedLine,
       `- True Peak: ${isSilencePeak(result.metrics.truePeakDbtp) ? "Silence" : `${formatMeasurementNumber(result.metrics.truePeakDbtp)} dBTP`}`,
-      `- Loudness Range: ${result.metrics.loudnessRangeValid === false ? "" : `${formatMeasurementNumber(result.metrics.loudnessRange)} LU${lraQualifier}`}`,
+      `- Loudness Range: ${result.metrics.loudnessRangeValid === false ? "No valid measurement" : `${formatMeasurementNumber(result.metrics.loudnessRange)} LU${lraQualifier}`}`,
       suggestedGainLine,
       projectedPeakLine,
       `- Decoder: ${markdownEscape(result.metadata.decoderLabel)}`,
@@ -457,7 +496,17 @@ export function buildMarkdownExport(jobs: AnalysisJob[]) {
     "# TruePeak Analysis Report",
     "",
     `Generated: ${generatedAt}`,
-    `Completed files: ${completed.length}`,
+    notMeasured.length
+      ? `Completed files: ${completed.length} of ${jobs.length}`
+      : `Completed files: ${completed.length}`,
+    ...(notMeasured.length
+      ? [
+          "",
+          `Not measured: ${notMeasured
+            .map((job) => `${markdownEscape(job.fileName) || "Untitled"} (${job.status})`)
+            .join(", ")}`,
+        ]
+      : []),
     "",
     ...sections.flatMap((section) => [section, ""]),
   ].join("\n").trimEnd();

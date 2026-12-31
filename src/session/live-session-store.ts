@@ -40,6 +40,12 @@ const RESTORE_LIMIT = MAX_SESSION_JOBS;
 // ---------------------------------------------------------------------------
 // Cross-tab ownership (finding [4]).
 //
+// Whether an owner is still open is answered by a Web Lock, not guessed from
+// its heartbeat: every page holds a lock named after its full owner id, and the
+// browser releases it when the page closes, reloads, or crashes. Frozen and
+// hidden pages keep theirs. See isPeerLive for the exact rule and the heartbeat
+// fallback; "live" and "closed" below mean that rule's answer.
+//
 // Two tabs open on the same origin share this one database. Without ownership,
 // a Clear Session or a job removal in one tab wipes/deletes records another tab
 // persisted, destroying that peer's only crash-recovery copy. Every record this
@@ -55,14 +61,15 @@ const RESTORE_LIMIT = MAX_SESSION_JOBS;
 //     nonce even though its sessionStorage was copied.
 //   * A tab may overwrite/delete/clear ONLY records whose full ownerId (stored
 //     half + nonce) matches its own, legacy rows with no owner (pre-ownership
-//     data, treated as stale-owned), or foreign rows whose heartbeat has gone
-//     stale (a crashed/closed peer). A foreign row with a fresh heartbeat is a
-//     live peer's and is left strictly untouched -- this is what stops a
+//     data, treated as stale-owned), or foreign rows whose owner has closed.
+//     A live peer's row is left strictly untouched -- this is what stops a
 //     cloned tab from clearing or deleting the original's rows just because it
 //     inherited the same sessionStorage id.
 //   * Restore SURFACES every valid row view-only (showing a completed result
-//     mutates nothing), and ADOPTS (re-stamps) own/stale/legacy rows, plus rows
-//     whose stored half matches even if the nonce differs -- a plain reload of
+//     mutates nothing), and ADOPTS (re-stamps) own/closed/legacy rows, plus rows
+//     whose stored half matches even if the nonce differs, unless that other
+//     page still holds its lock (it is then a duplicated tab, not this tab's
+//     previous load) -- without locks, a plain reload of
 //     this same tab re-evaluates the script (new nonce) but keeps the same
 //     sessionStorage, so without this the reloaded tab could not reclaim its
 //     own just-written rows until they aged past the stale window. This
@@ -71,11 +78,14 @@ const RESTORE_LIMIT = MAX_SESSION_JOBS;
 //     live peer's fresh row is surfaced but left owned by the peer -- only the
 //     mutating write/delete/clear paths withhold it. Surfacing (not withholding)
 //     on restore is what keeps single-tab recovery working after an accidental
-//     close: the per-tab ownerId dies with the tab, so within the stale window
-//     the reopened tab's OWN just-closed rows are indistinguishable from a live
-//     peer's; withholding them there would silently discard the finished batch.
-//   * heartbeatMs is refreshed on every write and, while the tab is open, by a
-//     periodic timer, so an active tab's rows never look crashed to a peer.
+//     close when locks are unavailable: the per-tab ownerId dies with the tab, so
+//     within the stale window the reopened tab's OWN just-closed rows are then
+//     indistinguishable from a live peer's; withholding them there would silently
+//     discard the finished batch.
+//   * heartbeatMs is set on every write. A periodic timer keeps it fresh only
+//     while the tab holds no lock, because then it is the one sign that the tab
+//     is open. A tab with a lock leaves its rows alone: touching a timestamp
+//     makes IndexedDB rewrite the whole record, timeline included.
 const OWNER_STORAGE_KEY = "truepeak-live-session-owner";
 // A tab with no usable sessionStorage (private mode, storage disabled) shares
 // this fixed id for its stored half. That disables cross-tab protection for
@@ -88,14 +98,23 @@ const FALLBACK_OWNER_ID = "truepeak-live-session-fallback-owner";
 // per-load nonce. Chosen so it cannot collide with a mintOwnerId() output
 // (crypto.randomUUID hyphens, or the base36/base36 fallback format).
 const OWNER_ID_SEPARATOR = "::";
-// A foreign record whose owner has not refreshed within this window is treated
-// as a crashed/closed tab's leftover: adoptable. Two minutes rides out a
+// Fallback for owners a lock cannot vouch for: a foreign record whose owner has
+// not refreshed within this window is treated as a crashed/closed tab's
+// leftover: adoptable. Two minutes rides out a
 // backgrounded or GC-paused tab and a slow write cycle, yet reclaims a genuinely
-// dead tab's copy promptly. Active tabs refresh well inside it.
+// dead tab's copy promptly. Tabs without a lock refresh well inside it.
 const STALE_AFTER_MS = 2 * 60 * 1000;
 // Comfortably under half the stale window, so an active tab refreshes at least
 // twice before it could be judged stale even if a tick is missed.
 const HEARTBEAT_INTERVAL_MS = 45 * 1000;
+const OWNER_LOCK_PREFIX = "truepeak-live-session-owner:";
+// Marks a page that is parked in the back/forward cache (see suspendOwnership).
+const SUSPENDED_OWNER_PREFIX = "truepeak-live-session-suspended:";
+// A lock request for a unique name and a lock query both answer within
+// milliseconds. If the browser never answers, storage work continues instead of
+// hanging: this page's stamps make no lock claim, and other pages' rows are
+// judged by isPeerLive's rules for a missing answer.
+const LOCK_ANSWER_TIMEOUT_MS = 1000;
 
 export interface LiveSessionOwnershipOptions {
   /** Overrides the sessionStorage-derived tab id. Injected by tests. */
@@ -183,61 +202,280 @@ function recordHeartbeat(record: Record<string, unknown>): number | null {
   return typeof heartbeat === "number" && Number.isFinite(heartbeat) ? heartbeat : null;
 }
 
-// Whether this tab may overwrite, delete, or clear a record outright: one it
-// owns (full id match), a legacy row with no owner, or a foreign row whose
-// heartbeat has gone stale. The sole protected case is a foreign row with a
-// fresh heartbeat -- a live peer's, which must never be touched. Deliberately
-// strict on ownership (no stored-half fallback): a duplicated tab shares the
-// stored half by construction, and must never be able to overwrite, delete, or
-// clear the original's rows just because of that. See isRestoreAdoptable for
-// the read-only path's relaxed rule.
-function isClaimable(
-  record: Record<string, unknown>,
-  ownerId: string,
-  now: number,
-  staleAfterMs: number,
-): boolean {
-  const owner = recordOwnerId(record);
-  if (owner === null) {
-    return true; // legacy row: stale-owned, adoptable + migratable
+function lockManager(): LockManager | null {
+  try {
+    return typeof navigator !== "undefined" ? navigator.locks ?? null : null;
+  } catch {
+    return null;
   }
-  if (owner === ownerId) {
-    return true; // our own row: always claimable regardless of heartbeat
+}
+
+function withTimeout<T>(promise: Promise<T>, fallback: T): Promise<T> {
+  return new Promise((resolve) => {
+    const timeoutId = setTimeout(() => resolve(fallback), LOCK_ANSWER_TIMEOUT_MS);
+    promise.then(
+      (value) => {
+        clearTimeout(timeoutId);
+        resolve(value);
+      },
+      () => {
+        clearTimeout(timeoutId);
+        resolve(fallback);
+      },
+    );
+  });
+}
+
+let tabOwnershipStarted = false;
+let releaseOwnerLock: (() => void) | null = null;
+let ownerLockSettled: Promise<void> = Promise.resolve();
+// True when this page may own rows stamped before its lock was granted (or while
+// it had none). Those depend on their heartbeat, so the timer has to refresh them
+// once more, which adds the lock claim.
+let hasStampsWithoutLock = false;
+
+function requestOwnerLock(locks: LockManager): void {
+  const ownerId = resolveOwnerId();
+  ownerLockSettled = new Promise((settled) => {
+    locks
+      .request(`${OWNER_LOCK_PREFIX}${ownerId}`, () =>
+        new Promise<void>((release) => {
+          releaseOwnerLock = release;
+          try {
+            localStorage.removeItem(`${SUSPENDED_OWNER_PREFIX}${ownerId}`);
+          } catch {
+            // The marker expires on its own.
+          }
+          settled();
+        }),
+      )
+      .catch(() => {
+        releaseOwnerLock = null;
+        settled();
+      });
+  });
+}
+
+// A page that goes into the back/forward cache gives up its lock and leaves a
+// timestamped marker instead. Keeping the lock there would cost the user the
+// cached page: Chromium evicts it as soon as another TruePeak tab asks which
+// locks are held ("weblocks-contention"), and the web platform tests expect a
+// page that holds a lock not to be cached at all. The marker keeps the parked
+// page's rows protected for the stale window, as its last heartbeat always did.
+// `persisted` is false for a close or a reload, where the browser drops the lock.
+function suspendOwnership(event: PageTransitionEvent): void {
+  if (!event.persisted || !releaseOwnerLock) {
+    return;
+  }
+  try {
+    localStorage.setItem(
+      `${SUSPENDED_OWNER_PREFIX}${resolveOwnerId()}`,
+      String(Date.now()),
+    );
+  } catch {
+    return; // no marker, so keep the lock: protecting the rows comes first
+  }
+  releaseOwnerLock();
+  releaseOwnerLock = null;
+}
+
+/**
+ * Hold this page's owner lock for as long as the page is open, so other tabs
+ * can tell its rows apart from a closed tab's. Safe to call more than once.
+ */
+export function startTabOwnership(): void {
+  const locks = lockManager();
+  if (tabOwnershipStarted || typeof window === "undefined" || !locks) {
+    return;
+  }
+  tabOwnershipStarted = true;
+  requestOwnerLock(locks);
+  window.addEventListener("pagehide", suspendOwnership);
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted && !releaseOwnerLock) {
+      requestOwnerLock(locks);
+    }
+  });
+}
+
+interface PeerLiveness {
+  /** Taken before the lock query; a row stamped later belongs to a page opened since. */
+  askedAt: number;
+  held: ReadonlySet<string>;
+  suspended: ReadonlyMap<string, number>;
+}
+
+function readSuspendedOwners(into: Map<string, number>): void {
+  try {
+    for (let index = localStorage.length - 1; index >= 0; index -= 1) {
+      const key = localStorage.key(index);
+      if (!key?.startsWith(SUSPENDED_OWNER_PREFIX)) {
+        continue;
+      }
+      const suspendedAt = Number(localStorage.getItem(key));
+      if (Date.now() - suspendedAt <= STALE_AFTER_MS) {
+        into.set(key.slice(SUSPENDED_OWNER_PREFIX.length), suspendedAt);
+      } else {
+        localStorage.removeItem(key);
+      }
+    }
+  } catch {
+    // Without localStorage no page can have parked itself this way.
+  }
+}
+
+// Which pages are open right now, or null when the browser cannot say.
+async function readPeerLiveness(): Promise<PeerLiveness | null> {
+  const locks = lockManager();
+  if (!locks) {
+    return null;
+  }
+  const askedAt = Date.now();
+  const suspended = new Map<string, number>();
+  // Read on both sides of the query: a page being parked or restored meanwhile
+  // is always covered by its marker or its lock.
+  readSuspendedOwners(suspended);
+  const snapshot = await withTimeout<LockManagerSnapshot | null>(locks.query(), null);
+  if (!snapshot) {
+    return null;
+  }
+  readSuspendedOwners(suspended);
+  const held = new Set<string>();
+  for (const lock of snapshot.held ?? []) {
+    if (lock.name?.startsWith(OWNER_LOCK_PREFIX)) {
+      held.add(lock.name.slice(OWNER_LOCK_PREFIX.length));
+    }
+  }
+  return { askedAt, held, suspended };
+}
+
+export interface OwnershipStamp {
+  ownerId: string;
+  now: number;
+  /** True once this page holds its lock, so its stamps can say so. */
+  lockHeld: boolean;
+}
+
+interface OwnershipContext extends OwnershipStamp {
+  staleAfterMs: number;
+  peers: PeerLiveness | null;
+}
+
+export function currentOwnershipStamp(
+  options: LiveSessionOwnershipOptions = {},
+): OwnershipStamp {
+  const ownerId = options.ownerId ?? resolveOwnerId();
+  return {
+    ownerId,
+    now: options.now ?? Date.now(),
+    lockHeld: releaseOwnerLock !== null && ownerId === resolveOwnerId(),
+  };
+}
+
+// IndexedDB transactions commit as soon as they are idle, so everything
+// ownership needs is resolved before one starts. The stamp is taken last: one
+// that claims the lock must be later than the moment the lock was granted.
+export async function resolveOwnership(
+  options: LiveSessionOwnershipOptions = {},
+): Promise<OwnershipContext> {
+  await withTimeout(ownerLockSettled, undefined);
+  const peers = await readPeerLiveness();
+  const stamp = currentOwnershipStamp(options);
+  if (!stamp.lockHeld) {
+    hasStampsWithoutLock = true;
+  }
+  return {
+    ...stamp,
+    staleAfterMs: options.staleAfterMs ?? STALE_AFTER_MS,
+    peers,
+  };
+}
+
+// Whether a record belongs to another page that is still open.
+//
+//   * Its owner holds the lock: open, however old the heartbeat is. This covers
+//     hidden, frozen, and duplicated tabs.
+//   * Its owner had the lock when it stamped the row, holds none now, and is not
+//     parked in the back/forward cache: closed, however fresh the heartbeat is.
+//     Only a stamp made after we asked is excepted, because that page opened
+//     too late to be in the answer.
+//   * Its owner had the lock when it stamped the row, but the browser did not
+//     answer: open. A page with a lock does not refresh its heartbeat, so an old
+//     one proves nothing, and deleting an open tab's only recovery copy is worse
+//     than keeping a closed tab's until the next answer.
+//   * Anything else (no lock support, a tab still running a release without
+//     locks, a parked page): open while its last sign of life is recent.
+//
+// `ownerLock` repeats the owner id instead of being a flag, so a release without
+// locks that adopts the row, and keeps fields it does not know, cannot leave a
+// claim that its own id is backed by a lock.
+function isPeerLive(record: Record<string, unknown>, context: OwnershipContext): boolean {
+  const owner = recordOwnerId(record);
+  if (owner === null || owner === context.ownerId) {
+    return false;
+  }
+  const { peers } = context;
+  if (peers?.held.has(owner)) {
+    return true;
+  }
+  if (!peers && record.ownerLock === owner) {
+    return true;
   }
   const heartbeat = recordHeartbeat(record);
-  if (heartbeat === null) {
-    return true; // owned but unheartbeated: cannot prove a live peer, so adopt
+  const suspendedAt = peers?.suspended.get(owner);
+  if (
+    peers &&
+    suspendedAt === undefined &&
+    record.ownerLock === owner &&
+    (heartbeat === null || heartbeat < peers.askedAt)
+  ) {
+    return false;
   }
-  return now - heartbeat > staleAfterMs;
+  if (heartbeat === null && suspendedAt === undefined) {
+    return false; // owned but unheartbeated: cannot prove a live peer, so adopt
+  }
+  return context.now - Math.max(heartbeat ?? 0, suspendedAt ?? 0) <= context.staleAfterMs;
+}
+
+// Whether this tab may overwrite, delete, or clear a record outright: anything
+// except a live peer's row, which must never be touched. That includes its own
+// rows and legacy rows with no owner. Deliberately strict on ownership (no
+// stored-half fallback): a duplicated tab shares the stored half by
+// construction, and must never be able to overwrite, delete, or clear the
+// original's rows just because of that. See isRestoreAdoptable for the
+// read-only path's relaxed rule.
+function isClaimable(record: Record<string, unknown>, context: OwnershipContext): boolean {
+  return !isPeerLive(record, context);
 }
 
 // Restore-only relaxation of isClaimable: a foreign row is also adoptable here
 // when its stored owner shares this tab's persisted (sessionStorage) half,
 // even though the in-memory nonce differs. That covers a plain reload of this
 // same tab, whose previous script evaluation minted a different nonce and
-// whose heartbeat may still look fresh. Never used by write, delete, or clear
-// (rule: adoptable on restore only) -- those must keep requiring the full id,
-// or a duplicated tab, which shares the persisted half by construction, could
-// use its own restore to claim and then destroy the original's rows.
-function isRestoreAdoptable(
+// whose heartbeat may still look fresh. An owner that still holds its lock is
+// not a previous load but a duplicated tab's original, so it is excluded:
+// adopting its rows would let this tab's next clear delete them. Never used by
+// write, delete, or clear (rule: adoptable on restore only).
+export function isRestoreAdoptable(
   record: Record<string, unknown>,
-  ownerId: string,
-  now: number,
-  staleAfterMs: number,
+  context: OwnershipContext,
 ): boolean {
-  if (isClaimable(record, ownerId, now, staleAfterMs)) {
+  if (isClaimable(record, context)) {
     return true;
   }
   const owner = recordOwnerId(record);
-  return owner !== null && storedOwnerPart(owner) === storedOwnerPart(ownerId);
+  return (
+    owner !== null &&
+    !context.peers?.held.has(owner) &&
+    storedOwnerPart(owner) === storedOwnerPart(context.ownerId)
+  );
 }
 
-function stampOwnership<T extends Record<string, unknown>>(
+export function stampOwnership<T extends Record<string, unknown>>(
   record: T,
-  ownerId: string,
-  now: number,
-): T & { ownerId: string; heartbeatMs: number } {
-  return { ...record, ownerId, heartbeatMs: now };
+  { ownerId, now, lockHeld }: OwnershipStamp,
+): T & { ownerId: string; heartbeatMs: number; ownerLock: string | null } {
+  return { ...record, ownerId, heartbeatMs: now, ownerLock: lockHeld ? ownerId : null };
 }
 
 export type LiveSessionStoreOperation = "open" | "read" | "write" | "delete" | "clear";
@@ -271,6 +509,8 @@ export type LiveSessionMutationOutcome<
       status: "committed";
       /** Number of requested records affected; clear uses zero. */
       count: number;
+      /** Records left in place because another open tab owns them (delete and clear). */
+      keptForPeersCount?: number;
     }
   | {
       operation: Operation;
@@ -513,6 +753,11 @@ async function withDatabase<
   }
 }
 
+interface MutationTally {
+  count: number;
+  keptForPeers: number;
+}
+
 // A mutation is committed only when the transaction's complete event fires.
 // Request success is intentionally insufficient: the transaction may still be
 // aborted later (for example under quota pressure). `apply` drives the requests
@@ -522,12 +767,12 @@ async function withDatabase<
 function runMutation<Operation extends LiveSessionMutationOperation>(
   database: IDBDatabase,
   operation: Operation,
-  apply: (store: IDBObjectStore, committed: { count: number }, transaction: IDBTransaction) => void,
+  apply: (store: IDBObjectStore, committed: MutationTally, transaction: IDBTransaction) => void,
   storeNames: string | string[] = STORE_NAME,
 ): Promise<LiveSessionMutationOutcome<Operation>> {
   return new Promise((resolve) => {
     let settled = false;
-    const committed = { count: 0 };
+    const committed: MutationTally = { count: 0, keptForPeers: 0 };
 
     const finish = (outcome: LiveSessionMutationOutcome<Operation>) => {
       if (settled) return;
@@ -539,7 +784,12 @@ function runMutation<Operation extends LiveSessionMutationOperation>(
       const transaction = database.transaction(storeNames, "readwrite");
 
       transaction.oncomplete = () => {
-        finish({ operation, status: "committed", count: committed.count });
+        finish({
+          operation,
+          status: "committed",
+          count: committed.count,
+          ...(committed.keptForPeers > 0 ? { keptForPeersCount: committed.keptForPeers } : {}),
+        });
       };
       transaction.onerror = () => {
         finish({
@@ -592,20 +842,19 @@ export async function writeLiveSessionJobs(
     return { operation: "write", status: "empty", count: 0 };
   }
 
-  const ownerId = options.ownerId ?? resolveOwnerId();
-  const now = options.now ?? Date.now();
-  const staleAfterMs = options.staleAfterMs ?? STALE_AFTER_MS;
   // Keep this tab's rows looking alive to peers for as long as it stays open.
   ensureHeartbeatTimer();
 
-  return withDatabase("write", (database) =>
-    runMutation(database, "write", (store, committed) => {
+  return withDatabase("write", async (database) => {
+    const ownership = await resolveOwnership(options);
+    return runMutation(database, "write", (store, committed) => {
       withResults.forEach((job) => {
         const base = {
           id: job.id,
           fileName: job.fileName,
           mimeType: job.mimeType,
           createdAt: job.createdAt,
+          ...(job.addedIndex ? { addedIndex: job.addedIndex } : {}),
           provenance: resolveAnalysisProvenance(job),
           result: job.result,
         };
@@ -617,21 +866,21 @@ export async function writeLiveSessionJobs(
         const withCreatedAt = hasUsableCreatedAt(base)
           ? base
           : { ...base, createdAt: deriveCreatedAt(base) };
-        const record = stampOwnership(withCreatedAt, ownerId, now);
+        const record = stampOwnership(withCreatedAt, ownership);
 
         // Read-before-write: never overwrite a live peer's row. Own, legacy, and
         // stale rows are claimable and receive this tab's fresh ownership stamp.
         const existingRequest = store.get(job.id);
         existingRequest.onsuccess = () => {
           const existing = existingRequest.result as Record<string, unknown> | undefined;
-          if (!existing || isClaimable(existing, ownerId, now, staleAfterMs)) {
+          if (!existing || isClaimable(existing, ownership)) {
             store.put(record);
             committed.count += 1;
           }
         };
       });
-    }),
-  );
+    });
+  });
 }
 
 export async function deleteLiveSessionJobs(
@@ -643,36 +892,35 @@ export async function deleteLiveSessionJobs(
     return { operation: "delete", status: "empty", count: 0 };
   }
 
-  const ownerId = options.ownerId ?? resolveOwnerId();
-  const now = options.now ?? Date.now();
-  const staleAfterMs = options.staleAfterMs ?? STALE_AFTER_MS;
-
-  return withDatabase("delete", (database) =>
-    runMutation(database, "delete", (store, committed) => {
+  return withDatabase("delete", async (database) => {
+    const ownership = await resolveOwnership(options);
+    return runMutation(database, "delete", (store, committed) => {
       uniqueJobIds.forEach((jobId) => {
         // Read-before-delete: only remove a row this tab owns or that a crashed
         // peer left behind. A live peer's recovery copy is left in place.
         const existingRequest = store.get(jobId);
         existingRequest.onsuccess = () => {
           const existing = existingRequest.result as Record<string, unknown> | undefined;
-          if (existing && isClaimable(existing, ownerId, now, staleAfterMs)) {
+          if (!existing) {
+            return;
+          }
+          if (isClaimable(existing, ownership)) {
             store.delete(jobId);
             committed.count += 1;
+          } else {
+            committed.keptForPeers += 1;
           }
         };
       });
-    }),
-  );
+    });
+  });
 }
 
 export async function clearLiveSessionStore(
   options: LiveSessionOwnershipOptions = {},
 ): Promise<LiveSessionMutationOutcome<"clear">> {
-  const ownerId = options.ownerId ?? resolveOwnerId();
-  const now = options.now ?? Date.now();
-  const staleAfterMs = options.staleAfterMs ?? STALE_AFTER_MS;
-
-  return withDatabase("clear", (database) =>
+  return withDatabase("clear", async (database) => {
+    const ownership = await resolveOwnership(options);
     // Scoped clear: remove this tab's own rows plus adoptable stale/legacy rows
     // (opportunistic cleanup of crashed-tab and pre-ownership leftovers), but
     // leave live peers' rows intact. A blind store.clear() here would destroy
@@ -684,7 +932,7 @@ export async function clearLiveSessionStore(
     // every Clear Session and could only be removed by clearing site data. Both
     // stores are cleared under the same ownership rule, in one transaction, so a
     // failure rolls the whole thing back rather than half-clearing.
-    runMutation(
+    return runMutation(
       database,
       "clear",
       (store, committed, transaction) => {
@@ -696,11 +944,13 @@ export async function clearLiveSessionStore(
               return;
             }
             const record = cursor.value as Record<string, unknown> | null | undefined;
-            if (
-              record &&
-              typeof record === "object" &&
-              isClaimable(record, ownerId, now, staleAfterMs)
-            ) {
+            if (!record || typeof record !== "object") {
+              cursor.continue();
+              return;
+            }
+            if (isPeerLive(record, ownership)) {
+              committed.keptForPeers += 1;
+            } else {
               cursor.delete();
               if (counts) {
                 // Only live rows count towards the reported total: quarantined
@@ -726,19 +976,16 @@ export async function clearLiveSessionStore(
         stopHeartbeatTimer();
       }
       return outcome;
-    }),
-  );
+    });
+  });
 }
 
 export async function readLiveSessionJobs(
   options: LiveSessionOwnershipOptions = {},
 ): Promise<LiveSessionReadOutcome> {
-  const ownerId = options.ownerId ?? resolveOwnerId();
-  const now = options.now ?? Date.now();
-  const staleAfterMs = options.staleAfterMs ?? STALE_AFTER_MS;
-
-  return withDatabase("read", (database) =>
-    new Promise<LiveSessionReadOutcome>((resolve) => {
+  return withDatabase("read", async (database) => {
+    const ownership = await resolveOwnership(options);
+    return new Promise<LiveSessionReadOutcome>((resolve) => {
       let settled = false;
       const jobs: AnalysisJob[] = [];
       let totalRecordCount = 0;
@@ -805,15 +1052,18 @@ export async function readLiveSessionJobs(
           // own rows immediately rather than waiting out the stale window.
           const claimable =
             record && typeof record === "object"
-              ? isRestoreAdoptable(record as Record<string, unknown>, ownerId, now, staleAfterMs)
+              ? isRestoreAdoptable(record as Record<string, unknown>, ownership)
               : true;
 
           const job = normalizeSessionJob(record);
           if (job) {
+            const addedIndex = (record as Record<string, unknown>).addedIndex;
             jobs.push({
               ...job,
+              ...(Number.isSafeInteger(addedIndex) ? { addedIndex: addedIndex as number } : {}),
               progressLabel: "Restored",
               restored: true,
+              ...(claimable ? {} : { ownedByOtherTab: true }),
               ...(job.provenance?.kind === "unverified-import"
                 ? { imported: true }
                 : {}),
@@ -824,13 +1074,13 @@ export async function readLiveSessionJobs(
             // surfaced above but deliberately NOT re-stamped -- leaving the peer
             // its ownership and thus its delete/clear authority over the row.
             if (claimable) {
-              if (recordOwnerId(record as Record<string, unknown>) !== ownerId) {
-                cursor.update(stampOwnership(record as Record<string, unknown>, ownerId, now));
+              if (recordOwnerId(record as Record<string, unknown>) !== ownership.ownerId) {
+                cursor.update(stampOwnership(record as Record<string, unknown>, ownership));
               }
               // Rows this tab already owns are not re-stamped here (that would
               // rewrite every restored record inside the restore transaction),
-              // but they still belong to this tab, so the heartbeat must keep
-              // them alive from now on.
+              // but they still belong to this tab, so the refresh that follows
+              // the restore has to cover them.
               claimedRecordCount += 1;
             }
             if (jobs.length >= RESTORE_LIMIT) {
@@ -846,7 +1096,9 @@ export async function readLiveSessionJobs(
           // data. Peer rows left in place are tallied so the overflow accounting
           // below stays exact.
           if (claimable) {
-            quarantine.put(record);
+            // Stamped like an adopted row: without that it keeps the previous
+            // page's owner id, and this tab's own Clear Session can skip it.
+            quarantine.put(stampOwnership(record as Record<string, unknown>, ownership));
             cursor.delete();
             quarantinedCount += 1;
           } else {
@@ -875,10 +1127,10 @@ export async function readLiveSessionJobs(
         transaction.oncomplete = () => {
           // The rows this restore claimed are now this tab's responsibility, so
           // start the keep-alive here rather than waiting for a write that a
-          // pure recovery never issues. The immediate refresh closes the gap
-          // before the first interval tick: a tab reopened after more than the
-          // stale window already carries expired heartbeats, and 45 s of that is
-          // long enough for a peer's Clear Session to adopt and delete them.
+          // pure recovery never issues. The immediate refresh covers rows this
+          // page already owned, which the restore does not re-stamp: they may
+          // carry an expired heartbeat, and the next tick is 45 s away (or, once
+          // the page holds its lock, writes nothing).
           if (claimedRecordCount > 0) {
             ensureHeartbeatTimer();
             void refreshLiveSessionHeartbeat(options);
@@ -891,6 +1143,13 @@ export async function readLiveSessionJobs(
           const overflowRecordCount = Math.max(
             0,
             totalRecordCount - jobs.length - quarantinedCount - skippedForeignCount,
+          );
+          // Files added together share one createdAt, and the index orders ties by
+          // their random ids, so put them back in the order they were added.
+          jobs.sort((left, right) =>
+            left.createdAt === right.createdAt
+              ? (left.addedIndex ?? 0) - (right.addedIndex ?? 0)
+              : left.createdAt < right.createdAt ? 1 : -1,
           );
           finish({
             operation: "read",
@@ -908,8 +1167,8 @@ export async function readLiveSessionJobs(
           message: describeError(error, "IndexedDB read failed."),
         });
       }
-    }),
-  );
+    });
+  });
 }
 
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -921,14 +1180,14 @@ function stopHeartbeatTimer(): void {
   }
 }
 
-// While the tab is open, refresh its own rows' heartbeats so a peer never
-// mistakes an idle-but-live tab for a crashed one. Started lazily on the first
-// write or restore, and only in a browser, so a Node test never starts a timer.
-// Restore has to start it too: a tab that recovers a session and then never
-// writes (the ordinary same-tab refresh, where the autosave diff is empty
-// because every restored row is already persisted) otherwise keeps the frozen
-// pre-refresh heartbeat, and two minutes later a peer's Clear Session deletes
-// the live tab's only recovery copy.
+// While the tab is open without a lock, refresh its own rows' heartbeats so a
+// peer never mistakes an idle-but-live tab for a crashed one. Started lazily on
+// the first write or restore, and only in a browser, so a Node test never starts
+// a timer. Restore has to start it too: a tab that recovers a session and then
+// never writes (the ordinary same-tab refresh, where the autosave diff is empty
+// because every restored row is already persisted) otherwise keeps a frozen
+// heartbeat, and two minutes later a peer's Clear Session deletes the live tab's
+// only recovery copy.
 function ensureHeartbeatTimer(): void {
   if (heartbeatTimer !== null || typeof window === "undefined") {
     return;
@@ -939,14 +1198,22 @@ function ensureHeartbeatTimer(): void {
   // and acting on it would silently stop the keep-alive for rows that had just
   // been written. Clear Session stops the timer explicitly instead, on its
   // confirmed commit, which is the only point where the tab provably owns no
-  // rows. One small transaction every 45 s is the cost of that certainty.
+  // rows.
+  //
+  // A tick does nothing while the lock vouches for every row. A refresh rewrites
+  // each record in full, about 450 MB a minute for an idle session of 1,000
+  // files. The timer itself keeps running, so the heartbeat resumes if the page
+  // ever loses its lock.
   heartbeatTimer = setInterval(() => {
+    if (releaseOwnerLock !== null && !hasStampsWithoutLock) {
+      return;
+    }
     void refreshLiveSessionHeartbeat();
   }, HEARTBEAT_INTERVAL_MS);
 }
 
-// Refresh heartbeatMs on every row this tab owns, in a single transaction; a
-// no-op when the tab owns nothing. The store is the authority on ownership, so
+// Re-stamp every row this tab owns (heartbeat and lock claim), in a single
+// transaction; a no-op when the tab owns nothing. The store is the authority on ownership, so
 // this cursors it rather than trusting any in-memory bookkeeping: rows past the
 // restore cap are owned by this tab too and must not be allowed to go stale.
 // Only own rows are touched, so it can never resurrect a cleared row or disturb
@@ -955,11 +1222,13 @@ function ensureHeartbeatTimer(): void {
 export async function refreshLiveSessionHeartbeat(
   options: LiveSessionOwnershipOptions = {},
 ): Promise<LiveSessionMutationOutcome<"write">> {
-  const ownerId = options.ownerId ?? resolveOwnerId();
-  const now = options.now ?? Date.now();
-
-  return withDatabase("write", (database) =>
-    runMutation(database, "write", (store, committed) => {
+  const outcome = await withDatabase("write", async (database) => {
+    const ownership = await resolveOwnership(options);
+    if (ownership.lockHeld) {
+      // Cleared before the transaction, so a stamp made meanwhile sets it again.
+      hasStampsWithoutLock = false;
+    }
+    return runMutation(database, "write", (store, committed) => {
       const cursorRequest = store.openCursor();
       cursorRequest.onsuccess = () => {
         const cursor = cursorRequest.result;
@@ -967,14 +1236,18 @@ export async function refreshLiveSessionHeartbeat(
           return;
         }
         const record = cursor.value as Record<string, unknown> | null | undefined;
-        if (record && typeof record === "object" && recordOwnerId(record) === ownerId) {
-          cursor.update({ ...record, heartbeatMs: now });
+        if (record && typeof record === "object" && recordOwnerId(record) === ownership.ownerId) {
+          cursor.update(stampOwnership(record, ownership));
           committed.count += 1;
         }
         cursor.continue();
       };
-    }),
-  );
+    });
+  });
+  if (outcome.status !== "committed") {
+    hasStampsWithoutLock = true; // nothing was re-stamped; the next tick retries
+  }
+  return outcome;
 }
 
 export const indexedDbLiveSessionStore: LiveSessionStore = {
@@ -983,17 +1256,3 @@ export const indexedDbLiveSessionStore: LiveSessionStore = {
   delete: deleteLiveSessionJobs,
   clear: clearLiveSessionStore,
 };
-
-// Compatibility adapters for the existing hook. They intentionally report
-// unavailable/blocked/failed writes as false; the Phase 2 hook integration can
-// switch to indexedDbLiveSessionStore + LiveSessionController for full status
-// visibility and autonomous retries.
-export async function persistLiveSessionJobs(jobs: AnalysisJob[]): Promise<boolean> {
-  const outcome = await writeLiveSessionJobs(jobs);
-  return outcome.status === "committed" || outcome.status === "empty";
-}
-
-export async function removeLiveSessionJobs(jobIds: string[]): Promise<boolean> {
-  const outcome = await deleteLiveSessionJobs(jobIds);
-  return outcome.status === "committed" || outcome.status === "empty";
-}

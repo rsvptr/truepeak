@@ -8,7 +8,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { JobStore } from "@/analysis/job-store";
+import { JobStore, throttleJobStore } from "@/analysis/job-store";
 import {
   subscribeLiveSessionPersistence,
   subscribePendingAnalysisCount,
@@ -33,7 +33,10 @@ import type {
   WorkerLane,
 } from "@/analysis/scheduler-types";
 import { getComplianceSummary } from "@/audio/compliance";
-import { shouldPreferBrowserDecoder } from "@/audio/browser-decode";
+import {
+  needsCompatibilityChannelOrder,
+  shouldPreferBrowserDecoder,
+} from "@/audio/browser-decode";
 import {
   DecodeResourceError,
   LARGE_MEMORY_AGGREGATE_PEAK_BYTES,
@@ -67,13 +70,20 @@ import {
 import {
   MAX_SESSION_FILE_BYTES,
   MAX_SESSION_JOBS,
+  SESSION_FILE_NOT_OPENED,
+  SESSION_FILE_TOO_LARGE,
   buildSessionFile,
   getSessionFileName,
   planSessionIntake,
 } from "@/audio/session-file";
 import {
   indexedDbLiveSessionStore,
+  startTabOwnership,
 } from "@/session/live-session-store";
+import {
+  readInterruptedAnalysisCount,
+  writePendingAnalysisCount,
+} from "@/session/pending-analysis-count";
 import {
   createLiveSessionController,
   type LiveSessionControllerResult,
@@ -90,12 +100,22 @@ import {
   reconcileSessionJobs,
 } from "@/audio/session-reconciliation";
 import { retargetAnalysisResult } from "@/audio/targeting";
-import { buildRecoveryNotice, composeJobError } from "@/lib/job-ui";
+import {
+  describeSkippedFiles,
+  planAudioIntake,
+} from "@/lib/audio-intake";
+import {
+  buildKeptForPeersNotice,
+  buildRecoveryNotice,
+  buildReplacedNotice,
+  composeJobError,
+} from "@/lib/job-ui";
 import {
   ANALYSIS_PAUSED_LABEL,
   getCompletedAnalysisJobs,
   isActiveJob,
   isIssueJob,
+  isUnfinishedJob,
 } from "@/lib/session-selectors";
 import { downloadTextFile, makeId } from "@/lib/utils";
 import { fileIdentityKey } from "@/lib/file-identity";
@@ -186,43 +206,9 @@ const IDLE_LANE_TEARDOWN_MS = 45_000;
 
 const SESSION_IMPORT_TIMEOUT_MS = 45_000;
 const PROBE_RESPONSE_TIMEOUT_MS = 18_000;
-const PENDING_ANALYSIS_COUNT_KEY = "truepeak-pending-analysis-count-v1";
-
-function readPendingAnalysisCount() {
-  try {
-    const count = Number.parseInt(window.localStorage.getItem(PENDING_ANALYSIS_COUNT_KEY) ?? "0", 10);
-    return Number.isSafeInteger(count) && count > 0 && count <= MAX_SESSION_JOBS
-      ? count
-      : 0;
-  } catch {
-    return 0;
-  }
-}
-
-function writePendingAnalysisCount(count: number) {
-  try {
-    if (count > 0) {
-      window.localStorage.setItem(PENDING_ANALYSIS_COUNT_KEY, String(count));
-    } else {
-      window.localStorage.removeItem(PENDING_ANALYSIS_COUNT_KEY);
-    }
-  } catch {
-    // This counter only explains work lost after a mobile tab discard. The
-    // completed-result recovery path remains authoritative when storage fails.
-  }
-}
 
 function countPendingAnalysisJobs(jobs: readonly AnalysisJob[]) {
-  return jobs.reduce(
-    (count, job) =>
-      job.status === "queued" ||
-      job.status === "reading" ||
-      job.status === "decoding" ||
-      job.status === "analyzing"
-        ? count + 1
-        : count,
-    0,
-  );
+  return jobs.filter(isUnfinishedJob).length;
 }
 
 function importSessionInWorker(file: File) {
@@ -234,14 +220,8 @@ function importSessionInWorker(file: File) {
           new URL("../workers/session-import.worker.ts", import.meta.url),
           { type: "module" },
         );
-      } catch (error) {
-        reject(
-          new Error(
-            error instanceof Error
-              ? `Session import worker could not start: ${error.message}`
-              : "Session import worker could not start.",
-          ),
-        );
+      } catch {
+        reject(new Error(SESSION_FILE_NOT_OPENED));
         return;
       }
 
@@ -263,18 +243,10 @@ function importSessionInWorker(file: File) {
 
       worker.onerror = (event) => {
         event.preventDefault();
-        finish(() =>
-          reject(
-            new Error(
-              event.message
-                ? `TruePeak couldn't open that session: ${event.message}`
-                : "TruePeak couldn't open that session. Reload the page and try again.",
-            ),
-          ),
-        );
+        finish(() => reject(new Error(SESSION_FILE_NOT_OPENED)));
       };
       worker.onmessageerror = () => {
-        finish(() => reject(new Error("Session import worker returned an unreadable result.")));
+        finish(() => reject(new Error(SESSION_FILE_NOT_OPENED)));
       };
       worker.onmessage = (event: MessageEvent<SessionImportWorkerResponse>) => {
         const message = event.data;
@@ -287,15 +259,9 @@ function importSessionInWorker(file: File) {
 
       try {
         worker.postMessage({ type: "import-session", file });
-      } catch (error) {
+      } catch {
         finish(() =>
-          reject(
-            new Error(
-              error instanceof Error
-                ? `Could not send the session file for validation: ${error.message}`
-                : "Could not send the session file for validation.",
-            ),
-          ),
+          reject(new Error(SESSION_FILE_NOT_OPENED)),
         );
       }
     },
@@ -389,11 +355,80 @@ export function resolveBrowserFirstRoute(
   mimeType: string,
   knownFootprint: boolean,
   trustedNative: boolean,
+  sourceMetadata: DecodeProbeMetadata | null,
 ) {
   return (
     (!knownFootprint || !trustedNative) &&
     preference !== "compatibility-first" &&
+    !needsCompatibilityChannelOrder(sourceMetadata) &&
     shouldPreferBrowserDecoder(fileName, mimeType)
+  );
+}
+
+// Checks a finished decode against the memory its lease holds, and reserves more
+// when it needed more. Outside the hook so the scheduler suite can run it.
+export function reserveDecodedAsset(
+  reservations: LaneReservations,
+  budget: DecodeBudget,
+  lane: WorkerLane,
+  lease: LaneLease,
+  asset: DecodedAudioTransfer,
+  workerUsage: DecodeResourceUsage | undefined,
+  browserRoute: boolean,
+) {
+  const footprint = validatePlanarChannels(
+    asset.channelBuffers.map((buffer) => ({
+      length: buffer.byteLength / Float32Array.BYTES_PER_ELEMENT,
+      byteLength: buffer.byteLength,
+    })),
+    asset,
+    budget,
+    "Decoded audio handoff",
+  );
+  if (
+    workerUsage != null &&
+    workerUsage.decodedBytes !== footprint.decodedBytes
+  ) {
+    throw new DecodeResourceError(
+      "invalid-metadata",
+      "Decoder resource accounting did not match the transferred PCM buffers.",
+    );
+  }
+
+  const actualPeakBytes = browserRoute
+    ? decodePeakResidentBytes("browser", footprint.decodedBytes)
+    : workerUsage?.outputBytes != null
+      ? decodePeakResidentBytes(
+          "compatibility-worker",
+          footprint.decodedBytes,
+          workerUsage.outputBytes,
+          workerUsage.sourceBytes,
+        )
+      : decodePeakResidentBytes(
+          "native-worker",
+          footprint.decodedBytes,
+        );
+  // A decode that stayed within what its lease holds needs no escalation: the
+  // aggregate already accounts for it, so other lanes may keep running. That is
+  // the reservation it was admitted under, or the larger one it took when the
+  // browser failed and the file moved to the compatibility decoder. Escalation
+  // to the conservative exclusive posture is reserved for a decode that needed
+  // MORE than that, which means the container header lied about its footprint
+  // (or an unplanned route produced more than the model allowed) and the job can
+  // only continue once it holds the full conservative reservation alone.
+  const exceededReservation = actualPeakBytes > lease.reservation.peakBytes;
+  const conservativeRoute =
+    (browserRoute || workerUsage?.outputBytes != null) && exceededReservation;
+  reservations.growLeasePeakReservation(
+    lane,
+    lease,
+    conservativeRoute
+      ? Math.max(
+          actualPeakBytes,
+          conservativeDecodePeakBytes(budget),
+        )
+      : actualPeakBytes,
+    conservativeRoute,
   );
 }
 
@@ -410,23 +445,45 @@ export interface UseTruePeakAnalyzerOptions {
   analysisMode?: AnalysisMode;
   analysisBlocked?: boolean;
   decodePreference?: DecodePreference;
+  // Short-lived confirmations. The caller shows them in the same place as its
+  // own, so the newest one is always the one on screen. Must be stable.
+  onNotice?: (message: string) => void;
   persistHistory?: boolean;
   parallelPreference?: ParallelLanesPreference;
   restoreReady?: boolean;
   recoveryWritesAllowed?: boolean;
 }
 
+const UNREADABLE_FILE_SUMMARY =
+  "TruePeak couldn't read this file. It may be damaged. Check that it plays in another app, then export it again as WAV or AIFF.";
 
 export function normalizeDecodeFailure(
   message: string,
-  decodePreference: DecodePreference,
   failureCode?: DecodeFailureCode,
   budget?: DecodeBudget,
 ) {
   const lower = message.toLowerCase();
 
-  if (lower.includes("data saver") && lower.includes("compatibility decoder")) {
+  // This one already says what to do.
+  if (lower.includes("data saver or a slow connection")) {
     return message;
+  }
+
+  if (lower.includes("decoder core could not load")) {
+    return "TruePeak couldn't load its compatibility decoder. Reload the page, then add this file again.";
+  }
+
+  const unreadableHeader = /^The (WAV|AIFF) header is incomplete or inconsistent/.exec(message);
+  if (unreadableHeader) {
+    return unreadableHeader[1] === "WAV"
+      ? "This WAV file is damaged or isn't really a WAV. Export it again from your DAW."
+      : "This AIFF file is damaged or isn't really an AIFF. Export it again from your DAW.";
+  }
+
+  // Both decoders failed. A code inferred from either half would describe only
+  // one of them.
+  if (/^(?:browser|primary) decode failed: /.test(lower)) {
+    return UNREADABLE_FILE_SUMMARY;
   }
 
   if (failureCode && failureCode !== "decode-failed") {
@@ -439,15 +496,7 @@ export function normalizeDecodeFailure(
     lower.includes("unable to decode") ||
     lower.includes("couldn't decode")
   ) {
-    if (decodePreference === "browser-first") {
-      return "TruePeak couldn't read this file with the browser decoder or the compatibility decoder. Try Compatibility first in Advanced options, or convert the file to WAV or AIFF.";
-    }
-
-    if (decodePreference === "compatibility-first") {
-      return "TruePeak couldn't read this file with the compatibility decoder. Try Browser first in Advanced options, or convert the file to WAV or AIFF.";
-    }
-
-    return "TruePeak couldn't decode this file in the browser. Try Browser first or Compatibility first in Advanced options, or convert the file to WAV or AIFF.";
+    return UNREADABLE_FILE_SUMMARY;
   }
 
   // Analysis-stage failures: the file decoded, but the PCM it produced was empty,
@@ -467,33 +516,6 @@ export function normalizeDecodeFailure(
   }
 
   return message;
-}
-
-const SUPPORTED_AUDIO_EXTENSIONS = new Set([
-  "wav",
-  "rf64",
-  "aif",
-  "aiff",
-  "aifc",
-  "mp3",
-  "m4a",
-  "aac",
-  "flac",
-  "ogg",
-  "opus",
-  "weba",
-]);
-
-// The file picker enforces `accept`, but drag-and-drop does not, so any dropped
-// file (a folder, a .txt, an image) would otherwise become a job that only fails
-// later at decode time. Filter intake centrally so both paths behave the same.
-export function isSupportedAudioFile(file: File) {
-  if (file.type.toLowerCase().startsWith("audio/")) {
-    return true;
-  }
-
-  const extension = file.name.split(".").pop()?.toLowerCase() ?? "";
-  return SUPPORTED_AUDIO_EXTENSIONS.has(extension);
 }
 
 export function completedHistoryFingerprint(jobs: AnalysisJob[]) {
@@ -587,19 +609,25 @@ export function useTruePeakAnalyzer(
   const analysisBlocked = options.analysisBlocked ?? false;
   const allowCompatibilityDecoder = options.allowCompatibilityDecoder ?? true;
   const decodePreference = options.decodePreference ?? "auto";
+  const onNotice = options.onNotice;
   const persistHistory = options.persistHistory ?? false;
   const parallelPreference = options.parallelPreference ?? "auto";
   const restoreReady = options.restoreReady ?? true;
   const recoveryWritesAllowed = options.recoveryWritesAllowed ?? true;
   const [jobStore] = useState(() => new JobStore());
+  const [jobView] = useState(() => throttleJobStore(jobStore, PROGRESS_COMMIT_INTERVAL_MS));
   const jobs = useSyncExternalStore(
-    jobStore.subscribe,
-    jobStore.getSnapshot,
-    jobStore.getSnapshot,
+    jobView.subscribe,
+    jobView.getSnapshot,
+    jobView.getSnapshot,
   );
-  const setJobs = jobStore.set;
+  // For everything except a running batch: `jobs` has the change right away.
+  // Work in progress writes to jobStore directly and shows at the view's pace.
+  const setJobs = useCallback((update: Parameters<typeof jobStore.set>[0]) => {
+    jobStore.set(update);
+    jobView.flush();
+  }, [jobStore, jobView]);
   const [recentSessions, setRecentSessions] = useState<RecentSessionEntry[]>([]);
-  const [notice, setNotice] = useState<string | null>(null);
   // Info the user still needs (a restore summary, skipped files). It never
   // times out: it stays until dismissed or replaced by the next one.
   const [persistentNotice, setPersistentNotice] = useState<string | null>(null);
@@ -678,6 +706,7 @@ export function useTruePeakAnalyzer(
     liveSessionController.captureGeneration(),
   );
   const persistenceFailureEpochRef = useRef(0);
+  const clearFailureRef = useRef<string | null>(null);
   const workerFaultRef = useRef<
     (
       lane: WorkerLane,
@@ -696,7 +725,6 @@ export function useTruePeakAnalyzer(
     decodePreference,
     target,
   });
-  const noticeTimeoutRef = useRef<number | null>(null);
   // Keep the latest settings readable from lane callbacks without retriggering
   // them. Updated in an effect (never during render) so a discarded render
   // can't leak its values; this effect is declared before every effect that
@@ -747,26 +775,17 @@ export function useTruePeakAnalyzer(
       return;
     }
 
-    setNotice(message);
-    if (noticeTimeoutRef.current) {
-      window.clearTimeout(noticeTimeoutRef.current);
-      noticeTimeoutRef.current = null;
-    }
-
     if (message) {
-      noticeTimeoutRef.current = window.setTimeout(() => {
-        setNotice(null);
-        noticeTimeoutRef.current = null;
-      }, 6000);
+      onNotice?.(message);
     }
-  }, []);
+  }, [onNotice]);
   const dismissErrorNotice = useCallback(() => setErrorNotice(null), []);
   const dismissPersistentNotice = useCallback(() => setPersistentNotice(null), []);
 
   const updateJob = useCallback(
     (jobId: string, updater: (job: AnalysisJob) => AnalysisJob) => {
       pendingProgressRef.current.delete(jobId);
-      setJobs((current) => {
+      jobStore.set((current) => {
         let changed = false;
         const next: AnalysisJob[] = current.map((job) => {
           if (job.id !== jobId) {
@@ -786,7 +805,7 @@ export function useTruePeakAnalyzer(
         return next;
       });
     },
-    [setJobs],
+    [jobStore],
   );
 
   const openWorkerCircuit = useCallback((jobId?: string) => {
@@ -816,8 +835,8 @@ export function useTruePeakAnalyzer(
       }
       return next;
     };
-    setJobs(pauseQueued);
-  }, [setJobs]);
+    jobStore.set(pauseQueued);
+  }, [jobStore]);
 
   const resumeWorkerCircuit = useCallback(() => {
     pendingProgressRef.current.clear();
@@ -880,7 +899,7 @@ export function useTruePeakAnalyzer(
       // Explicit checkpoints supersede any older progress sample still
       // waiting for the next coalescing interval.
       pendingProgressRef.current.delete(jobId);
-      setJobs((current) => {
+      jobStore.set((current) => {
         if (jobRunTokensRef.current.get(jobId) !== runToken) {
           return current;
         }
@@ -901,7 +920,7 @@ export function useTruePeakAnalyzer(
         return next;
       });
     },
-    [setJobs],
+    [jobStore],
   );
 
   const dropJobResources = useCallback((jobId: string) => {
@@ -920,7 +939,7 @@ export function useTruePeakAnalyzer(
     }
     pendingProgressRef.current = new Map();
 
-    setJobs((current) => {
+    jobStore.set((current) => {
       let changed = false;
       const next = current.map((job) => {
         const update = pending.get(job.id);
@@ -957,7 +976,7 @@ export function useTruePeakAnalyzer(
       }
       return next;
     });
-  }, [setJobs]);
+  }, [jobStore]);
 
   // Workers can emit dozens of progress messages per file across several
   // lanes. Keep only the latest sample for each job and commit the whole batch
@@ -1416,9 +1435,6 @@ export function useTruePeakAnalyzer(
       laneByJob.clear();
       heavyJobActiveRef.current = null;
       reservedPeakBytesRef.current = 0;
-      if (noticeTimeoutRef.current) {
-        window.clearTimeout(noticeTimeoutRef.current);
-      }
       if (progressCommitTimerRef.current != null) {
         window.clearTimeout(progressCommitTimerRef.current);
         progressCommitTimerRef.current = null;
@@ -1434,6 +1450,9 @@ export function useTruePeakAnalyzer(
     setRecentSessions(loadRecentSessions());
   }, [persistHistory]);
 
+  // Before the restore below, so the rows it claims carry this page's lock.
+  useEffect(() => startTabOwnership(), []);
+
   // Restore the previous session's completed results once on load. Restored
   // jobs are view-only (no File handle survives a refresh), exactly like jobs
   // imported from a session file.
@@ -1446,13 +1465,20 @@ export function useTruePeakAnalyzer(
     let cancelled = false;
     let readSettled = false;
     const generation = restoreGenerationRef.current;
-    const interruptedFileCount = readPendingAnalysisCount();
 
     const persistenceToken = persistenceGenerationRef.current;
-    void liveSessionController.read(persistenceToken).then((controllerResult) => {
-      if (cancelled || generation !== restoreGenerationRef.current) {
+    void Promise.all([
+      liveSessionController.read(persistenceToken),
+      readInterruptedAnalysisCount(),
+    ]).then(([controllerResult, interrupted]) => {
+      if (cancelled) {
         return;
       }
+      interrupted.forget();
+      if (generation !== restoreGenerationRef.current) {
+        return;
+      }
+      const interruptedFileCount = interrupted.count;
 
       const failure = persistenceFailureMessage(controllerResult, "restore");
       if (failure) {
@@ -1585,7 +1611,11 @@ export function useTruePeakAnalyzer(
     persistenceFailureEpoch: persistenceFailureEpochRef,
     describeFailure: persistenceFailureMessage,
     setIssue: setPersistenceIssue,
-  }), [jobStore, liveSessionController, recoveryWritesAllowed]);
+    onKeptForPeers: (keptCount) =>
+      pushNotice(buildKeptForPeersNotice("remove", keptCount), "lasting"),
+    clearFailure: clearFailureRef,
+    onRestoredReplaced: (count) => pushNotice(buildReplacedNotice(count)),
+  }), [jobStore, liveSessionController, pushNotice, recoveryWritesAllowed]);
 
   // Desktop browsers can ask before leaving. Mobile browsers usually cannot,
   // so pagehide also records the latest pending count for the restore notice.
@@ -1929,64 +1959,40 @@ export function useTruePeakAnalyzer(
             : Math.min(file.size, 256 * 1024);
         const header = await file.slice(0, preflightBytes).arrayBuffer();
         const metadata = inspectAudioContainer(header, file.size);
+        const decodedBytes = metadata
+          ? assertDecodedFootprint(metadata, budget, "Container preflight").decodedBytes
+          : null;
         let plan: JobResourcePlan;
-        if (metadata) {
-          const decodedBytes = assertDecodedFootprint(
-            metadata,
-            budget,
-            "Container preflight",
-          ).decodedBytes;
-          const footprintTrusted =
-            metadata.container !== "flac" ||
-            declaredDecodeCorroboratedByFileSize(decodedBytes, file.size);
-          if (footprintTrusted) {
-            plan = {
-              kind: "known",
-              decodedBytes,
-              trustedNative: metadata.nativeDecodeSafe,
-              sourceMetadata: {
-                sampleRate: metadata.sampleRate,
-                channelCount: metadata.channelCount,
-                frameCount: metadata.frameCount,
-                durationSeconds: metadata.durationSeconds,
-                codecName: metadata.container,
-                bitDepth: metadata.bitDepth,
-                label: metadata.container === "flac"
-                  ? "FLAC STREAMINFO"
-                  : `${metadata.container.toUpperCase()} header`,
-                frameCountExact: true,
-              },
-            };
-          } else {
-            let probedMetadata: DecodeProbeMetadata | null = null;
-            try {
-              probedMetadata = await probeCompressedSource(jobId, file, planGeneration);
-            } catch {
-              // Probe failures keep the conservative plan and are not surfaced.
-            }
-            const probedPlan = planProbedDecodeFootprint(probedMetadata, budget);
-            plan = probedPlan.kind === "known"
-              ? {
-                  kind: "known",
-                  decodedBytes: probedPlan.decodedBytes,
-                  trustedNative: false,
-                  sourceMetadata: {
-                    ...probedPlan.metadata,
-                    label: probedPlan.metadata.codecName
-                      ? `${probedPlan.metadata.codecName} probe`
-                      : "Source probe",
-                    frameCountExact: false,
-                  },
-                }
-              : { kind: "unknown" };
-          }
+        if (
+          metadata &&
+          decodedBytes != null &&
+          (metadata.container !== "flac" ||
+            declaredDecodeCorroboratedByFileSize(decodedBytes, file.size))
+        ) {
+          plan = {
+            kind: "known",
+            decodedBytes,
+            trustedNative: metadata.nativeDecodeSafe,
+            sourceMetadata: {
+              sampleRate: metadata.sampleRate,
+              channelCount: metadata.channelCount,
+              frameCount: metadata.frameCount,
+              durationSeconds: metadata.durationSeconds,
+              codecName: metadata.container,
+              bitDepth: metadata.bitDepth,
+              label: metadata.container === "flac"
+                ? "FLAC STREAMINFO"
+                : `${metadata.container.toUpperCase()} header`,
+              frameCountExact: true,
+            },
+          };
         } else {
           let probedMetadata: DecodeProbeMetadata | null = null;
           try {
             probedMetadata = await probeCompressedSource(jobId, file, planGeneration);
           } catch {
-            // A timed-out, rejected or crashed probe preserves old behavior by
-            // falling back to the conservative plan. It never fails the row.
+            // A timed-out, rejected or crashed probe falls back to the
+            // conservative plan. It never fails the row.
           }
           const probedPlan = planProbedDecodeFootprint(probedMetadata, budget);
           plan = probedPlan.kind === "known"
@@ -2023,7 +2029,6 @@ export function useTruePeakAnalyzer(
           const details = decodeFailureDetails(error);
           const summary = normalizeDecodeFailure(
             details.message,
-            settingsRef.current.decodePreference,
             details.code,
             decodeBudgetRef.current,
           );
@@ -2086,62 +2091,15 @@ export function useTruePeakAnalyzer(
       asset: DecodedAudioTransfer,
       workerUsage?: DecodeResourceUsage,
       browserRoute = false,
-    ) => {
-      const footprint = validatePlanarChannels(
-        asset.channelBuffers.map((buffer) => ({
-          length: buffer.byteLength / Float32Array.BYTES_PER_ELEMENT,
-          byteLength: buffer.byteLength,
-        })),
-        asset,
-        decodeBudgetRef.current,
-        "Decoded audio handoff",
-      );
-      if (
-        workerUsage != null &&
-        workerUsage.decodedBytes !== footprint.decodedBytes
-      ) {
-        throw new DecodeResourceError(
-          "invalid-metadata",
-          "Decoder resource accounting did not match the transferred PCM buffers.",
-        );
-      }
-
-      const actualPeakBytes = browserRoute
-        ? decodePeakResidentBytes("browser", footprint.decodedBytes)
-        : workerUsage?.outputBytes != null
-          ? decodePeakResidentBytes(
-              "compatibility-worker",
-              footprint.decodedBytes,
-              workerUsage.outputBytes,
-              workerUsage.sourceBytes,
-            )
-          : decodePeakResidentBytes(
-              "native-worker",
-              footprint.decodedBytes,
-            );
-      // A decode that stayed within the reservation it was admitted under
-      // needs no escalation: the aggregate already accounts for it, so other
-      // lanes may keep running. Escalation to the conservative exclusive
-      // posture is reserved for a decode that EXCEEDED its plan, which means
-      // the container header lied about its footprint (or an unplanned route
-      // produced more than the model allowed) and the job can only continue
-      // once it holds the full conservative reservation alone.
-      const exceededPlan =
-        actualPeakBytes > lease.reservation.plannedPeakBytes;
-      const conservativeRoute =
-        (browserRoute || workerUsage?.outputBytes != null) && exceededPlan;
-      reservations.growLeasePeakReservation(
-        lane,
-        lease,
-        conservativeRoute
-          ? Math.max(
-              actualPeakBytes,
-              conservativeDecodePeakBytes(decodeBudgetRef.current),
-            )
-          : actualPeakBytes,
-        conservativeRoute,
-      );
-    },
+    ) => reserveDecodedAsset(
+      reservations,
+      decodeBudgetRef.current,
+      lane,
+      lease,
+      asset,
+      workerUsage,
+      browserRoute,
+    ),
     [reservations],
   );
 
@@ -2275,7 +2233,7 @@ export function useTruePeakAnalyzer(
           runToken,
           "decoding",
           Math.min(0.42, 0.18 + tick * 0.02),
-          "Still decoding locally — large files can take a moment",
+          "Still decoding. Large files take longer.",
         );
       }, 4500);
     },
@@ -2385,58 +2343,32 @@ export function useTruePeakAnalyzer(
     [analysisBlocked, fillLanes, jobStore],
   );
 
-  const enqueueFiles = useCallback((input: FileList | File[]) => {
-    const allFiles = Array.from(input);
+  const enqueueFiles = useCallback((input: FileList | File[], dropNotice?: string | null) => {
     // One session is a review desk, not a database. The session limit is global:
     // it is enforced against every job already in the session, not per add, so a
     // runaway selection, a dropped drive, or a sequence of adds can never push
     // the session past MAX_SESSION_JOBS and freeze the tab. Overflow is reported
     // in the notice below, never silently dropped.
-    const intakePlan = planSessionIntake(jobStore.getSnapshot().length, allFiles.length);
-    const files = allFiles.slice(0, intakePlan.accepted);
-    const skippedOverCap = intakePlan.turnedAway;
-    const knownSignatures = new Set(fileSignaturesRef.current.values());
-    const accepted: File[] = [];
-    let skippedEmpty = 0;
-    let skippedDuplicates = 0;
-    let skippedUnsupported = 0;
+    const plan = planAudioIntake(
+      Array.from(input),
+      jobStore.getSnapshot().length,
+      fileSignaturesRef.current.values(),
+    );
+    // One timestamp for the whole add. Stamping each file let a batch straddle a
+    // millisecond, and "Newest first" then moved the later files to the top.
+    const createdAt = new Date().toISOString();
 
-    files.forEach((file) => {
-      if (file.size <= 0) {
-        skippedEmpty += 1;
-        return;
-      }
-
-      if (!isSupportedAudioFile(file)) {
-        skippedUnsupported += 1;
-        return;
-      }
-
-      const signature = fileIdentityKey(file);
-      if (signature && knownSignatures.has(signature)) {
-        skippedDuplicates += 1;
-        return;
-      }
-
-      if (signature) {
-        knownSignatures.add(signature);
-      }
-      accepted.push(file);
-    });
-
-    const nextJobs = accepted.map<AnalysisJob>((file) => {
+    const nextJobs = plan.accepted.map<AnalysisJob>((file, addedIndex) => {
       const id = makeId("analysis");
       filesRef.current.set(id, file);
-      const identity = fileIdentityKey(file);
-      if (identity) {
-        fileSignaturesRef.current.set(id, identity);
-      }
+      fileSignaturesRef.current.set(id, fileIdentityKey(file));
       return {
         id,
         fileName: file.name,
         mimeType: file.type,
         status: "queued",
-        createdAt: new Date().toISOString(),
+        createdAt,
+        addedIndex,
         progressPercent: 0,
         progressLabel: "Queued",
       };
@@ -2452,34 +2384,13 @@ export function useTruePeakAnalyzer(
       });
     }
 
-    const skippedParts = [
-      skippedDuplicates
-        ? `${skippedDuplicates} duplicate${skippedDuplicates === 1 ? "" : "s"}`
-        : null,
-      skippedUnsupported
-        ? `${skippedUnsupported} unsupported file${skippedUnsupported === 1 ? "" : "s"}`
-        : null,
-      skippedEmpty
-        ? `${skippedEmpty} empty file${skippedEmpty === 1 ? "" : "s"}`
-        : null,
-      skippedOverCap
-        ? `${skippedOverCap} over the ${MAX_SESSION_JOBS}-file session limit`
-        : null,
-    ].filter(Boolean);
-
-    if (skippedParts.length && nextJobs.length) {
-      pushNotice(
-        `Added ${nextJobs.length} file${nextJobs.length === 1 ? "" : "s"} and skipped ${skippedParts.join(" and ")}.`,
-        "lasting",
-      );
-    } else if (skippedParts.length) {
-      pushNotice(
-        `Skipped ${skippedParts.join(" and ")}.`,
-        "lasting",
-      );
+    // The lasting notice holds one message, so a drop's own skips join it.
+    const skipped = [describeSkippedFiles(plan), dropNotice].filter(Boolean).join(" ");
+    if (skipped) {
+      pushNotice(skipped, "lasting");
     } else if (nextJobs.length) {
       pushNotice(
-        `Queued ${nextJobs.length} file${nextJobs.length === 1 ? "" : "s"} for analysis.`,
+        `Added ${nextJobs.length} file${nextJobs.length === 1 ? "" : "s"}.`,
       );
     }
 
@@ -2488,6 +2399,13 @@ export function useTruePeakAnalyzer(
   }, [jobStore, pushNotice, resumeWorkerCircuit, setJobs]);
 
   const cancelJob = useCallback((jobId: string) => {
+    // The list renders a moment behind the store, so Cancel can be clicked on a
+    // file that has just finished. Its result stands.
+    const job = jobStore.getSnapshot().find((candidate) => candidate.id === jobId);
+    if (!job || !isUnfinishedJob(job)) {
+      return;
+    }
+
     invalidateJobRun(jobId);
 
     // JobStore updates synchronously, so rejection microtasks and fillLanes
@@ -2502,7 +2420,7 @@ export function useTruePeakAnalyzer(
     }
 
     fillLanesRef.current();
-  }, [interruptLane, invalidateJobRun, setJobs]);
+  }, [interruptLane, invalidateJobRun, jobStore, setJobs]);
 
   const cancelActiveJobs = useCallback(() => {
     const activeIds = new Set(
@@ -2550,7 +2468,8 @@ export function useTruePeakAnalyzer(
       startedAtMs: undefined,
       finishedAtMs: undefined,
     }));
-  }, [invalidateJobRun, resumeWorkerCircuit, updateJob]);
+    jobView.flush();
+  }, [invalidateJobRun, jobView, resumeWorkerCircuit, updateJob]);
 
   const retryIssues = useCallback(() => {
     const retryIds = new Set(
@@ -2587,7 +2506,7 @@ export function useTruePeakAnalyzer(
     });
 
     if (retryIds.size) {
-      pushNotice(`Re-queued ${retryIds.size} file${retryIds.size === 1 ? "" : "s"} with issues.`);
+      pushNotice(`Retrying ${retryIds.size} file${retryIds.size === 1 ? "" : "s"}.`);
     }
   }, [invalidateJobRun, jobStore, pushNotice, resumeWorkerCircuit, setJobs]);
 
@@ -2647,7 +2566,7 @@ export function useTruePeakAnalyzer(
       const keep = current.filter((job) => !finishedIds.has(job.id));
       return keep;
     });
-    pushNotice("Cleared finished files from the queue.");
+    pushNotice("Cleared finished files from this session.");
   }, [dropJobResources, pushNotice, setJobs]);
 
   const clearSession = useCallback(() => {
@@ -2684,17 +2603,28 @@ export function useTruePeakAnalyzer(
       const failure = persistenceFailureMessage(controllerResult, "clear");
       if (failure) {
         persistenceFailureEpochRef.current += 1;
+        clearFailureRef.current = failure;
         setPersistenceIssue(failure);
         return;
       }
 
       if (controllerResult.outcome.status === "committed") {
+        clearFailureRef.current = null;
         setPersistenceIssue(null);
-        pushNotice("Cleared the current analysis session and its browser recovery copy.");
+        const kept =
+          controllerResult.outcome.operation === "clear"
+            ? controllerResult.outcome.keptForPeersCount ?? 0
+            : 0;
+        if (kept > 0) {
+          pushNotice(buildKeptForPeersNotice("clear", kept), "lasting");
+        } else {
+          pushNotice("Session cleared.");
+        }
       }
     }).catch(() => {
       persistenceFailureEpochRef.current += 1;
-      setPersistenceIssue(describePersistenceFailure("clear", false));
+      clearFailureRef.current = describePersistenceFailure("clear", false);
+      setPersistenceIssue(clearFailureRef.current);
     });
   }, [interruptLane, liveSessionController, pushNotice, setJobs]);
 
@@ -2706,7 +2636,7 @@ export function useTruePeakAnalyzer(
     }
 
     pushNotice(
-      "TruePeak could not clear saved history from this browser. The existing history remains visible.",
+      "TruePeak couldn't clear saved history in this browser, so it's still here. Reload the page and try again.",
       "error",
     );
     return false;
@@ -2766,7 +2696,7 @@ export function useTruePeakAnalyzer(
   const importSession = useCallback(
     async (file: File) => {
       if (file.size > MAX_SESSION_FILE_BYTES) {
-        pushNotice("That session file is too large to import safely.", "error");
+        pushNotice(SESSION_FILE_TOO_LARGE, "error");
         return 0;
       }
 
@@ -2795,7 +2725,8 @@ export function useTruePeakAnalyzer(
       // against what is already present and then bounds the remainder to the
       // room left under MAX_SESSION_JOBS, so a portable import can never push a
       // full session past the limit the way file intake cannot.
-      const reconciledJobs = reconcileSessionJobs(importedJobs, settingsRef.current);
+      const reconciledJobs = reconcileSessionJobs(importedJobs, settingsRef.current)
+        .map((job, addedIndex) => ({ ...job, addedIndex }));
       const { added, skippedDuplicates, skippedOverCap } = mergeImportedJobs(
         jobStore.getSnapshot(),
         reconciledJobs,
@@ -2804,7 +2735,7 @@ export function useTruePeakAnalyzer(
       if (!added) {
         pushNotice(
           skippedOverCap
-            ? `This session is already at the ${MAX_SESSION_JOBS}-file limit, so no analyses were imported.`
+            ? `This session is already at the ${MAX_SESSION_JOBS.toLocaleString("en-GB")}-file limit, so nothing was added.`
             : `Added 0 files. Skipped ${skippedDuplicates} already in this session.`,
           "lasting",
         );
@@ -2826,14 +2757,14 @@ export function useTruePeakAnalyzer(
       const skippedParts = [
         skippedDuplicates ? `${skippedDuplicates} already in this session` : null,
         skippedOverCap
-          ? `${skippedOverCap} over the ${MAX_SESSION_JOBS}-file session limit`
+          ? `${skippedOverCap} over the ${MAX_SESSION_JOBS.toLocaleString("en-GB")}-file session limit`
           : null,
       ].filter(Boolean);
 
       pushNotice(
         skippedParts.length
-          ? `Loaded ${added} file${added === 1 ? "" : "s"} from the session (${skippedParts.join(", ")}).`
-          : `Loaded ${added} file${added === 1 ? "" : "s"} from the saved session.`,
+          ? `Added ${added} file${added === 1 ? "" : "s"} from the session file (${skippedParts.join(", ")}).`
+          : `Added ${added} file${added === 1 ? "" : "s"} from the session file.`,
         skippedParts.length ? "lasting" : "info",
       );
       return added;
@@ -2847,7 +2778,6 @@ export function useTruePeakAnalyzer(
     completedJobs,
     restoreSettled,
     recentSessions,
-    notice,
     errorNotice,
     dismissErrorNotice,
     persistentNotice,

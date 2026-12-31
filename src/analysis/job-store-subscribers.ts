@@ -4,6 +4,8 @@ import type {
   LiveSessionController,
   LiveSessionGenerationToken,
 } from "@/session/live-session-controller";
+import { planRestoredReplacements, takePlaceOf } from "@/audio/session-reconciliation";
+import { isActiveJob } from "@/lib/session-selectors";
 import type { AnalysisJob } from "@/types/audio";
 
 export interface LiveSessionSubscriptionOptions {
@@ -17,6 +19,12 @@ export interface LiveSessionSubscriptionOptions {
     action: "save" | "delete",
   ) => string | null;
   setIssue: (message: string | null) => void;
+  /** Removed rows whose stored copy stays because another open tab owns it. */
+  onKeptForPeers: (keptCount: number) => void;
+  /** The warning of a Clear session that failed. It outlasts later saves. */
+  clearFailure: MutableCell<string | null>;
+  /** How many restored rows gave way to added files, once per batch. */
+  onRestoredReplaced: (count: number) => void;
 }
 
 function subscribeAndRun(store: JobStore, listener: () => void) {
@@ -53,9 +61,56 @@ export function subscribeLiveSessionPersistence(
     persistenceFailureEpoch,
     describeFailure,
     setIssue,
+    onKeptForPeers,
+    clearFailure,
+    onRestoredReplaced,
   } = options;
 
-  return subscribeAndRun(store, () => {
+  // One save at a time. Each write opens the database and commits on its own, so
+  // a write per finished file falls far behind a big batch, and a reload loses
+  // what is still queued. Everything that finishes during a save goes into the
+  // next one together.
+  let saving = false;
+  let changedWhileSaving = false;
+  let subscribed = true;
+  let replacedCount = 0;
+
+  const reportReplaced = () => {
+    if (replacedCount && !saving && !store.getSnapshot().some(isActiveJob)) {
+      onRestoredReplaced(replacedCount);
+      replacedCount = 0;
+    }
+  };
+
+  // Runs only after the new results are committed. Dropping the restored rows is
+  // what deletes their recovery copies, through the pass this change starts, so
+  // a crash at any point leaves both copies or the new one.
+  const replaceRestored = (saved: AnalysisJob[], plan: Map<string, AnalysisJob>) => {
+    const jobs = store.getSnapshot();
+    const byId = new Map(jobs.map((job) => [job.id, job]));
+    const successors = new Map<string, AnalysisJob>();
+    for (const { id, result } of saved) {
+      const restored = plan.get(id);
+      const job = byId.get(id);
+      if (restored && byId.has(restored.id) && job?.result?.analyzedAt === result?.analyzedAt) {
+        successors.set(restored.id, takePlaceOf(job!, restored));
+      }
+    }
+    if (!successors.size) {
+      return;
+    }
+    replacedCount += successors.size;
+    const moved = new Set([...successors.values()].map((job) => job.id));
+    store.set(
+      jobs.filter((job) => !moved.has(job.id)).map((job) => successors.get(job.id) ?? job),
+    );
+  };
+
+  const persistChanges = () => {
+    if (saving) {
+      changedWhileSaving = true;
+    }
+
     const currentById = new Map<string, AnalysisJob>();
     for (const job of store.getSnapshot()) {
       if (job.result) {
@@ -78,23 +133,34 @@ export function subscribeLiveSessionPersistence(
     });
 
     if (!toSave.length && !toDelete.length) {
+      reportReplaced();
       return;
     }
 
     const persistenceToken = persistenceGeneration.current;
     const issueEpoch = persistenceFailureEpoch.current;
-    if (allowSaves && toSave.length) {
+    if (allowSaves && toSave.length && !saving) {
+      saving = true;
+      changedWhileSaving = false;
       toSave.forEach((job) => {
         persistedResults.current.set(job.id, job.result!.analyzedAt);
       });
-      void controller.write(toSave, persistenceToken).then((result) => {
+      const plan = planRestoredReplacements(store.getSnapshot(), toSave);
+      const records = toSave.map((job) => {
+        const restored = plan.get(job.id);
+        return restored ? takePlaceOf(job, restored) : job;
+      });
+      void controller.write(records, persistenceToken).then((result) => {
         const failure = describeFailure(result, "save");
         if (!failure) {
           if (
             result.outcome.status !== "superseded" &&
             persistenceFailureEpoch.current === issueEpoch
           ) {
-            setIssue(null);
+            setIssue(clearFailure.current);
+          }
+          if (result.outcome.status === "committed") {
+            replaceRestored(toSave, plan);
           }
           return;
         }
@@ -116,6 +182,14 @@ export function subscribeLiveSessionPersistence(
             persistedResults.current.delete(job.id);
           }
         });
+      }).then(() => {
+        saving = false;
+        // Only after a change, so a database that always fails is not retried
+        // forever. The pass reads the generation again: a clear may have moved it.
+        if (subscribed && changedWhileSaving) {
+          persistChanges();
+        }
+        reportReplaced();
       });
     }
 
@@ -127,11 +201,18 @@ export function subscribeLiveSessionPersistence(
       void controller.delete(toDelete, persistenceToken).then((result) => {
         const failure = describeFailure(result, "delete");
         if (!failure) {
+          const kept =
+            result.outcome.operation === "delete" && result.outcome.status === "committed"
+              ? result.outcome.keptForPeersCount ?? 0
+              : 0;
+          if (kept > 0) {
+            onKeptForPeers(kept);
+          }
           if (
             result.outcome.status !== "superseded" &&
             persistenceFailureEpoch.current === issueEpoch
           ) {
-            setIssue(null);
+            setIssue(clearFailure.current);
           }
           return;
         }
@@ -155,7 +236,19 @@ export function subscribeLiveSessionPersistence(
         });
       });
     }
-  });
+  };
+
+  const unsubscribe = subscribeAndRun(store, persistChanges);
+  return () => {
+    unsubscribe();
+    // Results that finished during the save in flight have no later pass to wait
+    // for if the page is going away, so they are handed over now.
+    if (saving && changedWhileSaving) {
+      saving = false;
+      persistChanges();
+    }
+    subscribed = false;
+  };
 }
 
 export interface HistorySubscriptionOptions {

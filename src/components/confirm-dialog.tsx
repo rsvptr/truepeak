@@ -11,9 +11,7 @@ interface ConfirmDialogProps {
   open: boolean;
   title: string;
   description: string;
-  confirmLabel?: string;
-  cancelLabel?: string;
-  tone?: "danger" | "default";
+  confirmLabel: string;
   onConfirm: () => void;
   onClose: () => void;
 }
@@ -22,9 +20,7 @@ export function ConfirmDialog({
   open,
   title,
   description,
-  confirmLabel = "Confirm",
-  cancelLabel = "Cancel",
-  tone = "danger",
+  confirmLabel,
   onConfirm,
   onClose,
 }: ConfirmDialogProps) {
@@ -43,8 +39,8 @@ export function ConfirmDialog({
     getInitialFocus: () => cancelButtonRef.current,
   });
   // The modal layer is released when `open` flips false (useModalFocus is
-  // keyed on it); the inert panel only stays mounted for its exit animation.
-  const { mounted, exiting, onAnimationEnd } = useExitPresence(open);
+  // keyed on it); the inert panel only stays mounted for its exit transition.
+  const { mounted, exiting } = useExitPresence(open);
 
   if (!mounted) {
     return null;
@@ -75,7 +71,6 @@ export function ConfirmDialog({
         aria-describedby={descriptionId}
         tabIndex={-1}
         inert={exiting}
-        onAnimationEnd={onAnimationEnd}
         className={cn(
           exiting ? "tp-dialog-out" : "tp-dialog-in",
           "relative z-10 max-h-[calc(100dvh_-_env(safe-area-inset-top)_-_env(safe-area-inset-bottom)_-_3rem)] w-full max-w-[460px] overflow-y-auto rounded-[28px] border border-[var(--line)] bg-[var(--surface-1)] p-5 shadow-[var(--shadow-elevated)] focus:outline-none sm:p-6",
@@ -83,22 +78,16 @@ export function ConfirmDialog({
       >
         <div className="flex items-start gap-4">
           <div
-            className={cn(
-              "flex h-11 w-11 shrink-0 items-center justify-center rounded-full border",
-              tone === "danger"
-                ? "tone-danger"
-                : "border-[color:var(--accent)]/20 bg-[color:var(--accent-soft)] text-[var(--accent-text)]",
-            )}
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border tone-danger"
             aria-hidden="true"
           >
             <AlertTriangle className="h-5 w-5" />
           </div>
           <div className="min-w-0">
-            <div className="text-[0.6875rem] uppercase tracking-[0.18em] text-[var(--muted)]">Please confirm</div>
-            <h2 id={titleId} className="mt-2 text-xl font-semibold text-[var(--ink)]">
+            <h2 id={titleId} className="wrap-anywhere text-xl font-semibold text-[var(--ink)]">
               {title}
             </h2>
-            <p id={descriptionId} className="mt-3 text-sm leading-6 text-[var(--muted)]">
+            <p id={descriptionId} className="mt-2 text-sm leading-6 text-[var(--muted)]">
               {description}
             </p>
           </div>
@@ -109,12 +98,12 @@ export function ConfirmDialog({
             Cancel first (UX-028). */}
         <div className="mt-6 flex flex-col gap-2 sm:flex-row sm:justify-end">
           <Button ref={cancelButtonRef} type="button" size="sm" variant="secondary" onClick={onClose}>
-            {cancelLabel}
+            Cancel
           </Button>
           <Button
             type="button"
             size="sm"
-            variant={tone === "danger" ? "danger" : "primary"}
+            variant="danger"
             onClick={() => {
               onConfirm();
               onClose();

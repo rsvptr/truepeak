@@ -5,7 +5,7 @@ export default function manifest(): MetadataRoute.Manifest {
   return {
     name: "TruePeak",
     short_name: "TruePeak",
-    description: "Loudness and true peak analysis in your browser, for mastering, delivery checks, and quick file review.",
+    description: "Measure LUFS, loudness range, and true peak for music, podcasts, and broadcast audio. Compare files with a delivery target. Nothing is uploaded.",
     start_url: "/",
     display: "standalone",
     background_color: "#071412",

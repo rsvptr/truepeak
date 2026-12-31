@@ -4,13 +4,11 @@
 // depth, pages per directory, callback wait, and total elapsed time.
 
 export const MAX_DROPPED_FILES = 2000;
-const TRUEPEAK_RELATIVE_PATH_PROPERTY = "truepeakRelativePath" as const;
 
 const MAX_DROPPED_ENTRIES = 8000;
 const MAX_DIRECTORY_DEPTH = 12;
 const MAX_DIRECTORY_PAGES = 256;
 const MAX_DROP_TRAVERSAL_MS = 5000;
-const MAX_RELATIVE_PATH_LENGTH = 4096;
 
 export interface DropTraversalBudget {
   maxFiles: number;
@@ -28,16 +26,29 @@ const DEFAULT_DROP_TRAVERSAL_BUDGET: Readonly<DropTraversalBudget> = Object.free
   deadlineMs: MAX_DROP_TRAVERSAL_MS,
 });
 
+/** Why part of a drop was left out, in the order the notice reports them. */
+export type DropSkipReason = "file-limit" | "item-limit" | "depth" | "time" | "unreadable";
+
 export interface DroppedFilesResult {
   files: File[];
-  truncated: boolean;
+  skipReasons: DropSkipReason[];
 }
 
-type FileWithTruePeakPath = File & {
-  readonly truepeakRelativePath?: string;
-};
-
-const relativePathFallback = new WeakMap<File, string>();
+/** One sentence per reason, or null when the whole drop was read. */
+export function describeDropSkips(reasons: readonly DropSkipReason[]): string | null {
+  const limit = MAX_DROPPED_FILES.toLocaleString("en-GB");
+  const sentences: Record<DropSkipReason, string> = {
+    "file-limit": `That drop has more than ${limit} files, so only the first ${limit} were considered. Drop the rest separately.`,
+    "item-limit": "That drop has more files and folders than TruePeak can scan at once, so some were skipped. Drop smaller folders separately.",
+    depth: `Folders more than ${MAX_DIRECTORY_DEPTH} levels deep were skipped. Drop those folders on their own.`,
+    time: "That drop took too long to read, so some items were skipped. Drop smaller folders separately.",
+    unreadable: "Some items in that drop couldn't be read, so they were skipped. Check that you can open them, then add them again.",
+  };
+  const parts = (Object.keys(sentences) as DropSkipReason[])
+    .filter((reason) => reasons.includes(reason))
+    .map((reason) => sentences[reason]);
+  return parts.length ? parts.join(" ") : null;
+}
 
 function boundedInteger(value: number | undefined, fallback: number, ceiling: number) {
   if (!Number.isSafeInteger(value) || value == null || value <= 0) {
@@ -76,57 +87,6 @@ function resolveTraversalBudget(
       DEFAULT_DROP_TRAVERSAL_BUDGET.deadlineMs,
     ),
   };
-}
-
-function cleanPathPart(name: string) {
-  const cleaned = name
-    .replace(/[\\/\0]/g, "_")
-    .replace(/^\.{1,2}$/, "_")
-    .slice(0, 255);
-  return cleaned || "_";
-}
-
-function appendRelativePath(parentPath: string, name: string) {
-  const part = cleanPathPart(name);
-  const path = parentPath ? `${parentPath}/${part}` : part;
-  return path.slice(0, MAX_RELATIVE_PATH_LENGTH);
-}
-
-function rememberRelativePath(file: File, relativePath: string) {
-  // A basename alone is not extra identity. Only files reached below a
-  // directory receive a path, so two plain dropped files with the same
-  // name/size/time remain distinct inputs.
-  if (!relativePath.includes("/")) {
-    return;
-  }
-
-  const boundedPath = relativePath.slice(0, MAX_RELATIVE_PATH_LENGTH);
-  relativePathFallback.set(file, boundedPath);
-  try {
-    Object.defineProperty(file, TRUEPEAK_RELATIVE_PATH_PROPERTY, {
-      configurable: true,
-      enumerable: false,
-      value: boundedPath,
-      writable: false,
-    });
-  } catch {
-    // Some browser File objects are non-extensible. The module-local WeakMap
-    // keeps the path available through getDroppedFileRelativePath without
-    // copying the File's bytes.
-  }
-}
-
-export function getDroppedFileRelativePath(file: File) {
-  const customPath =
-    (file as FileWithTruePeakPath)[TRUEPEAK_RELATIVE_PATH_PROPERTY] ??
-    relativePathFallback.get(file) ??
-    file.webkitRelativePath;
-  if (!customPath) {
-    return "";
-  }
-
-  const normalized = customPath.replace(/\\/g, "/").slice(0, MAX_RELATIVE_PATH_LENGTH);
-  return normalized.includes("/") ? normalized : "";
 }
 
 function fileAt(files: FileList, index: number) {
@@ -209,7 +169,11 @@ export async function collectDroppedFiles(
 ): Promise<DroppedFilesResult> {
   const budget = resolveTraversalBudget(requestedBudget);
   const deadlineAt = performance.now() + budget.deadlineMs;
-  let truncated = false;
+  const skipReasons = new Set<DropSkipReason>();
+  const result = (files: File[]): DroppedFilesResult => ({
+    files,
+    skipReasons: [...skipReasons],
+  });
 
   // Snapshot only bounded prefixes synchronously: items and files can become
   // unreadable once the drop handler yields, but spreading either collection
@@ -223,7 +187,7 @@ export async function collectDroppedFiles(
     }
   }
   if (flatLength > flatFiles.length) {
-    truncated = true;
+    skipReasons.add("file-limit");
   }
 
   const rootEntries: FileSystemEntry[] = [];
@@ -232,7 +196,7 @@ export async function collectDroppedFiles(
   if (items) {
     for (let index = 0; index < items.length; index += 1) {
       if (performance.now() >= deadlineAt || entriesVisited >= budget.maxEntries) {
-        truncated = true;
+        skipReasons.add(entriesVisited >= budget.maxEntries ? "item-limit" : "time");
         break;
       }
 
@@ -254,40 +218,51 @@ export async function collectDroppedFiles(
   }
 
   if (!rootEntries.length) {
-    return { files: flatFiles, truncated };
+    return result(flatFiles);
   }
 
   const collected: File[] = [];
+  const addLimitReason = () => {
+    skipReasons.add(
+      collected.length >= budget.maxFiles
+        ? "file-limit"
+        : entriesVisited >= budget.maxEntries
+          ? "item-limit"
+          : "time",
+    );
+  };
+  // A read that ran into the deadline returns nothing, just like one that failed.
+  // Its timer can fire a fraction of a millisecond before the clock gets there.
+  const addReadFailure = () => {
+    skipReasons.add(remainingDeadlineMs(deadlineAt) <= 1 ? "time" : "unreadable");
+  };
 
   const walk = async (
     entry: FileSystemEntry,
     depth: number,
-    parentPath: string,
     alreadyCounted = false,
   ): Promise<void> => {
     if (
       collected.length >= budget.maxFiles ||
       performance.now() >= deadlineAt
     ) {
-      truncated = true;
+      addLimitReason();
       return;
     }
     if (!alreadyCounted) {
       if (entriesVisited >= budget.maxEntries) {
-        truncated = true;
+        addLimitReason();
         return;
       }
       entriesVisited += 1;
     }
 
-    const relativePath = appendRelativePath(parentPath, entry.name);
     if (entry.isFile) {
       const file = await entryToFile(entry as FileSystemFileEntry, deadlineAt);
       if (!file) {
-        truncated = true;
+        addReadFailure();
         return;
       }
-      rememberRelativePath(file, relativePath);
       collected.push(file);
       return;
     }
@@ -296,7 +271,7 @@ export async function collectDroppedFiles(
       return;
     }
     if (depth >= budget.maxDepth) {
-      truncated = true;
+      skipReasons.add("depth");
       return;
     }
 
@@ -304,7 +279,7 @@ export async function collectDroppedFiles(
     try {
       reader = (entry as FileSystemDirectoryEntry).createReader();
     } catch {
-      truncated = true;
+      addReadFailure();
       return;
     }
 
@@ -315,13 +290,13 @@ export async function collectDroppedFiles(
         entriesVisited >= budget.maxEntries ||
         performance.now() >= deadlineAt
       ) {
-        truncated = true;
+        addLimitReason();
         return;
       }
 
       const page = await readEntriesPage(reader, deadlineAt);
       if (page == null) {
-        truncated = true;
+        addReadFailure();
         return;
       }
       pagesRead += 1;
@@ -337,14 +312,14 @@ export async function collectDroppedFiles(
           entriesVisited >= budget.maxEntries ||
           performance.now() >= deadlineAt
         ) {
-          truncated = true;
+          addLimitReason();
           return;
         }
-        await walk(page[index], depth + 1, relativePath);
+        await walk(page[index], depth + 1);
       }
     }
 
-    truncated = true;
+    skipReasons.add("item-limit");
   };
 
   for (const entry of rootEntries) {
@@ -352,15 +327,15 @@ export async function collectDroppedFiles(
       collected.length >= budget.maxFiles ||
       performance.now() >= deadlineAt
     ) {
-      truncated = true;
+      addLimitReason();
       break;
     }
-    await walk(entry, 0, "", true);
+    await walk(entry, 0, true);
   }
 
   if (!collected.length && flatFiles.length) {
-    return { files: flatFiles, truncated };
+    return result(flatFiles);
   }
 
-  return { files: collected, truncated };
+  return result(collected);
 }

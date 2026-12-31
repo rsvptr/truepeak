@@ -1,5 +1,6 @@
-import { countComplianceStates, getComplianceSummary } from "@/audio/compliance";
+import { complianceScreenName, countComplianceStates, getComplianceSummary, getShownGain, isIncompleteResult } from "@/audio/compliance";
 import { resolveAnalysisProvenance } from "@/audio/session-file";
+import { isSilencePeak, roundToMeasurementPrecision } from "@/lib/format";
 import type { AnalysisJob, AnalysisMode, TargetPreset } from "@/types/audio";
 import type { QueueFilter, QueueSort } from "@/lib/workspace-route";
 
@@ -46,6 +47,18 @@ export function isPausedAnalysisJob(job: AnalysisJob) {
 
 export function isActiveJob(job: AnalysisJob) {
   return ACTIVE_STATUSES.has(job.status) && !isPausedAnalysisJob(job);
+}
+
+/** Work that has no outcome yet, including rows paused by the worker circuit. */
+export function isUnfinishedJob(job: AnalysisJob) {
+  return ACTIVE_STATUSES.has(job.status);
+}
+
+/** The id a row goes by now: its own, or that of the file that took its place. */
+export function currentJobId<Id extends string | null>(jobs: readonly AnalysisJob[], id: Id) {
+  return id == null || jobs.some((job) => job.id === id)
+    ? id
+    : jobs.find((job) => job.replacedJobId === id)?.id ?? id;
 }
 
 export function isIssueJob(job: AnalysisJob) {
@@ -123,13 +136,17 @@ export function buildQueueSearchHaystack(job: AnalysisJob) {
   if (cached !== undefined) {
     return cached;
   }
+  const verdict = job.result ? getComplianceSummary(job.result) : null;
   const haystack = [
     job.fileName,
     job.status,
     job.result?.metadata.decoderLabel ?? "",
     job.result?.metadata.channelLayout.name ?? "",
     job.result?.target?.label ?? "",
-    job.result ? getComplianceSummary(job.result)?.label ?? "" : "",
+    // The stored name and the screen name, so a search for either finds the file.
+    ...(verdict ? [verdict.label, complianceScreenName(verdict.state)] : []),
+    job.result?.metrics.integratedValid === false ? "Integrated unavailable" : "",
+    job.result && isIncompleteResult(job.result) ? "Incomplete" : "",
   ].join("\n").toLowerCase();
   queueSearchHaystackCache.set(job, haystack);
   return haystack;
@@ -144,6 +161,7 @@ export function queueJobMatchesView(
     queueFilter === "all" ||
     (queueFilter === "active" && isActiveJob(job)) ||
     (queueFilter === "complete" && job.status === "complete") ||
+    (queueFilter === "attention" && isAttentionJob(job)) ||
     (queueFilter === "issues" && isIssueJob(job));
   return matchesFilter && (
     !normalizedSearchQuery || buildQueueSearchHaystack(job).includes(normalizedSearchQuery)
@@ -235,14 +253,46 @@ export function averageIntegratedLufs(jobs: AnalysisJob[]) {
   return count ? sum / count : null;
 }
 
+function isAttentionJob(job: AnalysisJob) {
+  if (!job.result) {
+    return false;
+  }
+  if (job.result.metrics.integratedValid === false || isIncompleteResult(job.result)) {
+    return true;
+  }
+  const compliance = getComplianceSummary(job.result);
+  return compliance != null && compliance.state !== "on-target";
+}
+
 export function getAttentionJobs(jobs: CompletedAnalysisJob[]) {
-  return jobs.filter((job) => {
-    if (job.result.metrics.integratedValid === false) {
-      return true;
-    }
+  return jobs.filter(isAttentionJob);
+}
+
+export type BatchDirection = "below" | "above" | "mixed";
+
+/**
+ * Which side of the target the whole batch sits on, from the measured distance
+ * and not the verdict: a ceiling-limited file can be on either side. A file
+ * inside the tolerance is on neither side, so it makes the batch mixed.
+ */
+export function getBatchDirection(jobs: CompletedAnalysisJob[]): BatchDirection | null {
+  let direction: BatchDirection | null = null;
+  for (const job of jobs) {
     const compliance = getComplianceSummary(job.result);
-    return compliance != null && compliance.state !== "on-target";
-  });
+    if (!compliance || !job.result.target) {
+      continue;
+    }
+    const delta = compliance.deltaFromTargetLufs;
+    if (Math.abs(delta) <= roundToMeasurementPrecision(job.result.target.toleranceLufs)) {
+      return "mixed";
+    }
+    const side = delta < 0 ? "below" : "above";
+    if (direction && direction !== side) {
+      return "mixed";
+    }
+    direction = side;
+  }
+  return direction;
 }
 
 function getComplianceCounts(jobs: CompletedAnalysisJob[]) {
@@ -318,7 +368,7 @@ export function getHighestProjectedPeakJob(jobs: CompletedAnalysisJob[]) {
     jobs.filter(
       (job) =>
         job.result.metrics.integratedValid !== false &&
-        job.result.metrics.projectedTruePeakDbtp != null,
+        getShownGain(job.result).projectedTruePeakDbtp != null,
     ),
     (job) => job.result.metrics.projectedTruePeakDbtp!,
   );
@@ -329,7 +379,7 @@ export function getLargestMoveJob(jobs: CompletedAnalysisJob[]) {
     jobs.filter(
       (job) =>
         job.result.metrics.integratedValid !== false &&
-        job.result.metrics.targetDeltaDb != null,
+        getShownGain(job.result).targetDeltaDb != null,
     ),
     (job) => Math.abs(job.result.metrics.targetDeltaDb!),
   );
@@ -341,7 +391,7 @@ function getClosestToTargetJob(jobs: CompletedAnalysisJob[], targetLufs: number 
   }
 
   return pickExtreme(
-    jobs.filter(hasValidIntegratedMeasurement),
+    jobs.filter((job) => hasValidIntegratedMeasurement(job) && !isIncompleteResult(job.result)),
     (job) => Math.abs(job.result.metrics.integratedLufs - targetLufs),
     "asc",
   );
@@ -357,12 +407,18 @@ function getSessionChannelLayouts(jobs: CompletedAnalysisJob[]) {
 
 export function getTargetedFocusJobs(jobs: CompletedAnalysisJob[]) {
   // One compliance computation per job; the dedupe pass preserves the original
-  // priority order (invalid, ceiling-limited, remaining attention, then below).
+  // priority order (incomplete, invalid, ceiling-limited, remaining attention,
+  // then below).
+  const incompleteJobs: CompletedAnalysisJob[] = [];
   const invalidJobs: CompletedAnalysisJob[] = [];
   const ceilingLimitedJobs: CompletedAnalysisJob[] = [];
   const attentionJobs: CompletedAnalysisJob[] = [];
   const belowTargetJobs: CompletedAnalysisJob[] = [];
   for (const job of jobs) {
+    if (isIncompleteResult(job.result)) {
+      incompleteJobs.push(job);
+      continue;
+    }
     if (job.result.metrics.integratedValid === false) {
       invalidJobs.push(job);
       continue;
@@ -381,6 +437,7 @@ export function getTargetedFocusJobs(jobs: CompletedAnalysisJob[]) {
   const seen = new Set<string>();
 
   return [
+    ...incompleteJobs,
     ...invalidJobs,
     ...ceilingLimitedJobs,
     ...attentionJobs,
@@ -397,6 +454,7 @@ export function getTargetedFocusJobs(jobs: CompletedAnalysisJob[]) {
 function getMeasureOnlyFocusJobs(jobs: CompletedAnalysisJob[]) {
   const seen = new Set<string>();
   const ordered = [
+    ...jobs.filter((job) => isIncompleteResult(job.result)),
     ...sortByMetric(jobs, (job) => job.result.metrics.truePeakDbtp),
     ...sortByMetric(
       jobs.filter(hasValidLoudnessRange),
@@ -442,10 +500,15 @@ export function deriveSessionStats(
     averageIntegrated: averageIntegratedLufs(readyJobs),
     averageMove: average(
       readyJobs
-        .map((job) => job.result.metrics.targetDeltaDb)
+        .map((job) => getShownGain(job.result).targetDeltaDb)
         .filter((value): value is number => value != null),
     ),
-    averagePeak: average(readyJobs.map((job) => job.result.metrics.truePeakDbtp)),
+    batchDirection: getBatchDirection(readyJobs),
+    averagePeak: average(
+      readyJobs
+        .map((job) => job.result.metrics.truePeakDbtp)
+        .filter((value) => !isSilencePeak(value)),
+    ),
     ceilingLimitedJobs: readyJobs.filter(
       (job) => getComplianceSummary(job.result)?.state === "ceiling-limited",
     ),
@@ -460,6 +523,7 @@ export function deriveSessionStats(
     decoderMix: getDecoderMix(readyJobs),
     highestProjectedPeak: getHighestProjectedPeakJob(readyJobs),
     hottestPeakJob,
+    incompleteCount: readyJobs.filter((job) => isIncompleteResult(job.result)).length,
     invalidIntegratedCount: readyJobs.filter(
       (job) => job.result.metrics.integratedValid === false,
     ).length,

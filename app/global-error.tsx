@@ -19,7 +19,7 @@ export default function GlobalError({
   return (
     <html lang="en">
       <head>
-        <title>Something went wrong · TruePeak</title>
+        <title>TruePeak stopped working</title>
       </head>
       <body
         style={{
@@ -35,11 +35,11 @@ export default function GlobalError({
         }}
       >
         <div style={{ maxWidth: 420, textAlign: "center" }}>
-          <h1 style={{ fontSize: "1.125rem", fontWeight: 600, margin: 0 }}>Something went wrong</h1>
+          <h1 style={{ fontSize: "1.125rem", fontWeight: 600, margin: 0 }}>TruePeak stopped working</h1>
           <p style={{ marginTop: 12, fontSize: "0.875rem", lineHeight: 1.5, opacity: 0.8 }}>
-            The application hit an unexpected error and stopped. If local recovery storage
-            was available and its latest write completed, finished results should return
-            after a reload. You can try again now, or reload the page if it keeps happening.
+            TruePeak stopped because of an unexpected error. Try again first. If that
+            doesn&apos;t help, reload the page. Finished results come back if this browser
+            could save them. Files still being analyzed have to be added again.
           </p>
           <div style={{ marginTop: 20, display: "flex", justifyContent: "center", gap: 8 }}>
             <button

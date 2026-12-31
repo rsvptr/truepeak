@@ -35,6 +35,13 @@ export function getSessionFileName() {
 // MAX_SESSION_TIMELINE_POINTS are separate format/trust-boundary limits.
 export const MAX_SESSION_FILE_BYTES = 64 * 1024 * 1024;
 export const MAX_SESSION_JOBS = 1000;
+export const SESSION_FILE_TOO_LARGE = "That session file is over the 64 MB limit. Export it again with fewer files.";
+/** The app or the browser failed, not the file. */
+export const SESSION_FILE_NOT_OPENED = "TruePeak couldn't open that session. Reload the page and try again.";
+const NOT_A_SESSION_FILE = "That file isn't a TruePeak session. Choose a session file exported from TruePeak.";
+const DAMAGED_SESSION_FILE = "This session file is damaged or was edited by hand. Export it again from TruePeak, then open it.";
+const unreadableResult = (index: number) =>
+  `Result ${index + 1} in this session file can't be read, so nothing was added. Export the session again from TruePeak.`;
 export const MAX_SESSION_TIMELINE_POINTS = 500_000;
 
 export interface SessionIntakePlan {
@@ -287,7 +294,8 @@ function readFiniteFloat32Array(value: unknown, maxPoints: number): Float32Array
   const result = value instanceof Float32Array ? value : new Float32Array(value.length);
   for (let index = 0; index < value.length; index += 1) {
     const entry = value[index];
-    if (!isFiniteNumber(entry)) {
+    // Checked at the stored precision: a finite 1e39 becomes Infinity here.
+    if (!isFiniteNumber(entry) || !Number.isFinite(Math.fround(entry))) {
       return null;
     }
     result[index] = entry;
@@ -307,7 +315,11 @@ function readNullableFloat32Array(
   const result = value instanceof Float32Array ? value : new Float32Array(value.length);
   for (let index = 0; index < value.length; index += 1) {
     const entry = value[index];
-    if (entry !== null && !isFiniteNumber(entry) && !Number.isNaN(entry)) {
+    if (
+      entry !== null &&
+      !Number.isNaN(entry) &&
+      (!isFiniteNumber(entry) || !Number.isFinite(Math.fround(entry)))
+    ) {
       return null;
     }
     result[index] = entry === null ? Number.NaN : entry;
@@ -703,6 +715,21 @@ export function allocateTimelinePoints(lengths: number[]): number[] {
   return allocations;
 }
 
+/** NaN where the stretch holds no reading. */
+function highestWithin(series: Float32Array, from: number, to: number) {
+  let highest = NaN;
+  for (let index = from; index <= to; index += 1) {
+    if (!(series[index] <= highest) && Number.isFinite(series[index])) {
+      highest = series[index];
+    }
+  }
+  return highest;
+}
+
+const nullIfMissing = (value: number) => (Number.isFinite(value) ? value : null);
+
+// Every point that stays takes the highest readings of the samples around it, so a
+// short peak is still in the chart after the timeline has been thinned out.
 export function downsampleTimeline(
   timeline: AnalysisTimeline,
   pointCount: number,
@@ -726,6 +753,14 @@ export function downsampleTimeline(
     : Array.from({ length: retainedCount }, (_, index) =>
         Math.round((index * (originalCount - 1)) / (retainedCount - 1)),
       );
+  const midpoint = (left: number) => Math.floor((indexes[left] + indexes[left + 1]) / 2);
+  const highest = (series: Float32Array) => indexes.map((_, index) =>
+    highestWithin(
+      series,
+      index === 0 ? 0 : midpoint(index - 1) + 1,
+      index === indexes.length - 1 ? originalCount - 1 : midpoint(index),
+    ),
+  );
   const firstTime = timeline.timeSeconds[indexes[0]];
   const finalTime = timeline.timeSeconds[indexes[indexes.length - 1]];
   const portableStep = retainedCount === originalCount
@@ -737,13 +772,9 @@ export function downsampleTimeline(
   return {
     stepDurationSeconds: portableStep,
     timeSeconds: indexes.map((index) => timeline.timeSeconds[index]),
-    momentaryLufs: indexes.map((index) =>
-      Number.isFinite(timeline.momentaryLufs[index]) ? timeline.momentaryLufs[index] : null,
-    ),
-    shortTermLufs: indexes.map((index) =>
-      Number.isFinite(timeline.shortTermLufs[index]) ? timeline.shortTermLufs[index] : null,
-    ),
-    truePeakDbtp: indexes.map((index) => timeline.truePeakDbtp[index]),
+    momentaryLufs: highest(timeline.momentaryLufs).map(nullIfMissing),
+    shortTermLufs: highest(timeline.shortTermLufs).map(nullIfMissing),
+    truePeakDbtp: highest(timeline.truePeakDbtp),
   };
 }
 
@@ -781,15 +812,15 @@ export function buildSessionFile(jobs: AnalysisJob[]): string {
   }
   if (completed.length > MAX_SESSION_JOBS) {
     throw new SessionExportError(
-      `This session has ${completed.length} completed analyses, above the portable-session limit of ${MAX_SESSION_JOBS}. No analyses were exported.`,
+      `This session has ${completed.length.toLocaleString("en-GB")} results, and a session file holds up to ${MAX_SESSION_JOBS.toLocaleString("en-GB")}. Remove some files, then export it again.`,
     );
   }
 
-  const normalizedTimelines = completed.map((job, index) => {
+  const normalizedTimelines = completed.map((job) => {
     const timeline = normalizeTimeline(job.result.metrics.timeline, Number.MAX_SAFE_INTEGER);
     if (!timeline) {
       throw new SessionExportError(
-        `Analysis ${index + 1} has an invalid or unaligned timeline and cannot be exported.`,
+        `The result for ${job.fileName} can't be saved in a session file. Remove it from the session, then export again.`,
       );
     }
     return timeline;
@@ -828,7 +859,7 @@ export function buildSessionFile(jobs: AnalysisJob[]): string {
     const normalized = normalizeSessionJob(candidate);
     if (!normalized?.result) {
       throw new SessionExportError(
-        `Analysis ${index + 1} (${job.fileName}) does not satisfy the portable-session schema.`,
+        `The result for ${job.fileName} can't be saved in a session file. Remove it from the session, then export again.`,
       );
     }
 
@@ -862,8 +893,10 @@ export function buildSessionFile(jobs: AnalysisJob[]): string {
   const serialized = JSON.stringify(payload);
   const byteLength = new Blob([serialized]).size;
   if (byteLength > MAX_SESSION_FILE_BYTES) {
+    // Rounded up, so a file just over the limit never reads as equal to it.
+    const sizeMb = Math.ceil(byteLength / (1024 * 1024));
     throw new SessionExportError(
-      `The portable session would be ${byteLength} UTF-8 bytes, above the ${MAX_SESSION_FILE_BYTES}-byte import limit. No file was created.`,
+      `This session is too large to save as one file (${sizeMb} MB, and the limit is ${MAX_SESSION_FILE_BYTES / (1024 * 1024)} MB). Remove some files, then export it again.`,
     );
   }
 
@@ -896,23 +929,23 @@ export function parseSessionFile(
   options: SessionImportOptions = {},
 ): SessionImportResult {
   if (new Blob([text]).size > MAX_SESSION_FILE_BYTES) {
-    return { jobs: [], error: "That session file is too large to import safely." };
+    return { jobs: [], error: SESSION_FILE_TOO_LARGE };
   }
 
   let data: unknown;
   try {
     data = JSON.parse(text);
   } catch {
-    return { jobs: [], error: "This file is not valid JSON." };
+    return { jobs: [], error: NOT_A_SESSION_FILE };
   }
 
   if (!data || typeof data !== "object") {
-    return { jobs: [], error: "This is not a TruePeak session file." };
+    return { jobs: [], error: NOT_A_SESSION_FILE };
   }
 
   const envelope = data as Record<string, unknown>;
   if (envelope.app !== SESSION_APP || envelope.kind !== SESSION_KIND) {
-    return { jobs: [], error: "This is not a TruePeak session file." };
+    return { jobs: [], error: NOT_A_SESSION_FILE };
   }
   if (envelope.version !== LEGACY_SESSION_VERSION && envelope.version !== SESSION_VERSION) {
     return {
@@ -922,27 +955,27 @@ export function parseSessionFile(
   }
   const sourceVersion = envelope.version as 1 | 2;
   if (!normalizeIsoDate(envelope.exportedAt)) {
-    return { jobs: [], sourceVersion, error: "The session export date is invalid." };
+    return { jobs: [], sourceVersion, error: DAMAGED_SESSION_FILE };
   }
   if (!Array.isArray(envelope.jobs) || !envelope.jobs.length) {
     return {
       jobs: [],
       sourceVersion,
-      error: "The session file does not contain any analyses.",
+      error: "This session file has no results in it.",
     };
   }
   if (envelope.jobs.length > MAX_SESSION_JOBS) {
     return {
       jobs: [],
       sourceVersion,
-      error: `The session contains ${envelope.jobs.length} analyses, above the import limit of ${MAX_SESSION_JOBS}. Nothing was imported.`,
+      error: `This session file has ${envelope.jobs.length.toLocaleString("en-GB")} results, and a session holds up to ${MAX_SESSION_JOBS.toLocaleString("en-GB")}, so nothing was added. Export it again with fewer files.`,
     };
   }
   if (!Number.isSafeInteger(envelope.jobCount) || envelope.jobCount !== envelope.jobs.length) {
     return {
       jobs: [],
       sourceVersion,
-      error: "This session file is damaged or was edited by hand. Export it again from TruePeak, then open it.",
+      error: DAMAGED_SESSION_FILE,
     };
   }
 
@@ -957,7 +990,7 @@ export function parseSessionFile(
       return {
         jobs: [],
         sourceVersion,
-        error: `Analysis ${index + 1} is malformed. Nothing was imported.`,
+        error: unreadableResult(index),
       };
     }
 
@@ -969,7 +1002,7 @@ export function parseSessionFile(
       return {
         jobs: [],
         sourceVersion,
-        error: `Analysis ${index + 1} is not a completed result. Nothing was imported.`,
+        error: unreadableResult(index),
       };
     }
 
@@ -978,7 +1011,7 @@ export function parseSessionFile(
       return {
         jobs: [],
         sourceVersion,
-        error: `Analysis ${index + 1} is invalid or inconsistent. Nothing was imported.`,
+        error: unreadableResult(index),
       };
     }
 

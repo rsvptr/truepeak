@@ -43,7 +43,7 @@ export const LRA_UNSTABLE_WARNING =
 // delivery (44.1/48 kHz and above) never cross the threshold.
 export const LOW_SAMPLE_RATE_KWEIGHTING_THRESHOLD = 24000;
 export const LOW_SAMPLE_RATE_KWEIGHTING_WARNING =
-  "Sample rate is below 24 kHz; K-weighted loudness can read up to ~0.4 LU high versus the 48 kHz ITU-R BS.1770 reference near Nyquist.";
+  "Sample rate is below 24 kHz, so loudness can read up to about 0.4 LU too high.";
 
 export const TRUE_PEAK_FIR = [
   [0.001708984375, 0.010986328125, -0.0196533203125, 0.033203125, -0.0594482421875, 0.1373291015625, 0.97216796875, -0.102294921875, 0.047607421875, -0.026611328125, 0.014892578125, -0.00830078125],
@@ -303,112 +303,149 @@ function percentileRoundedRank(sortedValues: number[], percentile: number) {
   return sortedValues[index];
 }
 
-function calculatePeaks(
+const [P0_0, P0_1, P0_2, P0_3, P0_4, P0_5, P0_6, P0_7, P0_8, P0_9, P0_10, P0_11] = TRUE_PEAK_FIR[0];
+const [P1_0, P1_1, P1_2, P1_3, P1_4, P1_5, P1_6, P1_7, P1_8, P1_9, P1_10, P1_11] = TRUE_PEAK_FIR[1];
+const [P2_0, P2_1, P2_2, P2_3, P2_4, P2_5, P2_6, P2_7, P2_8, P2_9, P2_10, P2_11] = TRUE_PEAK_FIR[2];
+const [P3_0, P3_1, P3_2, P3_3, P3_4, P3_5, P3_6, P3_7, P3_8, P3_9, P3_10, P3_11] = TRUE_PEAK_FIR[3];
+
+// The largest magnitude the four phases reach for the twelve samples that end at
+// `at`. This is the hottest code in the app, so the phases are written out
+// instead of looped over nested arrays. The products are added in tap order,
+// which keeps every rounding the same as in the plain loop
+// (scripts/dsp/validate-dsp.mjs compares the two bit for bit).
+function interpolatedPeak(samples: Float32Array, at: number) {
+  const s0 = samples[at];
+  const s1 = samples[at - 1];
+  const s2 = samples[at - 2];
+  const s3 = samples[at - 3];
+  const s4 = samples[at - 4];
+  const s5 = samples[at - 5];
+  const s6 = samples[at - 6];
+  const s7 = samples[at - 7];
+  const s8 = samples[at - 8];
+  const s9 = samples[at - 9];
+  const s10 = samples[at - 10];
+  const s11 = samples[at - 11];
+  const phase0 = Math.abs(
+    s0 * P0_0 + s1 * P0_1 + s2 * P0_2 + s3 * P0_3 + s4 * P0_4 + s5 * P0_5 +
+    s6 * P0_6 + s7 * P0_7 + s8 * P0_8 + s9 * P0_9 + s10 * P0_10 + s11 * P0_11,
+  );
+  const phase1 = Math.abs(
+    s0 * P1_0 + s1 * P1_1 + s2 * P1_2 + s3 * P1_3 + s4 * P1_4 + s5 * P1_5 +
+    s6 * P1_6 + s7 * P1_7 + s8 * P1_8 + s9 * P1_9 + s10 * P1_10 + s11 * P1_11,
+  );
+  const phase2 = Math.abs(
+    s0 * P2_0 + s1 * P2_1 + s2 * P2_2 + s3 * P2_3 + s4 * P2_4 + s5 * P2_5 +
+    s6 * P2_6 + s7 * P2_7 + s8 * P2_8 + s9 * P2_9 + s10 * P2_10 + s11 * P2_11,
+  );
+  const phase3 = Math.abs(
+    s0 * P3_0 + s1 * P3_1 + s2 * P3_2 + s3 * P3_3 + s4 * P3_4 + s5 * P3_5 +
+    s6 * P3_6 + s7 * P3_7 + s8 * P3_8 + s9 * P3_9 + s10 * P3_10 + s11 * P3_11,
+  );
+  return Math.max(phase0, phase1, phase2, phase3);
+}
+
+// Frame order first, so the error names the earliest bad sample.
+function assertFiniteSamples(channels: Float32Array[], start: number, end: number) {
+  for (let frame = start; frame < end; frame += 1) {
+    for (let channelIndex = 0; channelIndex < channels.length; channelIndex += 1) {
+      if (!Number.isFinite(channels[channelIndex][frame])) {
+        throw new Error(`Decoded audio contains a non-finite sample at frame ${frame + 1}, channel ${channelIndex + 1}.`);
+      }
+    }
+  }
+}
+
+// Exported for the bit-for-bit comparison with the plain loop in the DSP suite.
+export function calculatePeaks(
   asset: DecodedAudioAsset,
   stepSamples: number,
   onProgress?: AnalysisProgressCallback,
 ) {
-  const frameCount = asset.channels[0]?.length ?? 0;
-  const history = asset.channels.map(() => new Float32Array(24));
-  const historyIndex = new Array(asset.channels.length).fill(0);
-  // Largest magnitude in each channel's current twelve-sample window, and the
-  // tap that holds it. Maintained so the oversampling FIR can be skipped where
-  // no phase could beat the peak already reported for this scope.
-  const windowMax = new Float64Array(asset.channels.length);
-  const windowMaxTap = new Int32Array(asset.channels.length);
+  const { channels } = asset;
+  const frameCount = channels[0]?.length ?? 0;
+  // The first eleven windows reach back before the file, where there is silence.
+  const heads = channels.map((samples) => {
+    const head = new Float32Array(22);
+    head.set(samples.subarray(0, 11), 11);
+    return head;
+  });
   const truePeakByStep: number[] = [];
   const progressStride = Math.max(1, Math.floor(frameCount / 20));
+  let nextProgressFrame = 0;
 
   let overallSamplePeak = 0;
   let overallTruePeak = 0;
-  let stepPeak = 0;
 
-  for (let frame = 0; frame < frameCount; frame += 1) {
-    if (onProgress && frame % progressStride === 0) {
-      onProgress(frame / frameCount);
+  for (let start = 0; start < frameCount; start += stepSamples) {
+    if (onProgress && start >= nextProgressFrame) {
+      onProgress(start / frameCount);
+      nextProgressFrame += progressStride;
     }
+    const end = Math.min(frameCount, start + stepSamples);
 
-    for (let channelIndex = 0; channelIndex < asset.channels.length; channelIndex += 1) {
-      const sample = asset.channels[channelIndex][frame];
-      if (!Number.isFinite(sample)) {
-        throw new Error(`Decoded audio contains a non-finite sample at frame ${frame + 1}, channel ${channelIndex + 1}.`);
+    // A bin's true peak is never below its sample peak, so it starts from there.
+    // Knowing that before any interpolation lets the gate below skip more windows.
+    let stepPeak = 0;
+    for (const samples of channels) {
+      for (let frame = start; frame < end; frame += 1) {
+        const magnitude = Math.abs(samples[frame]);
+        if (magnitude > stepPeak) {
+          stepPeak = magnitude;
+        } else if (Number.isNaN(magnitude)) {
+          assertFiniteSamples(channels, start, end);
+        }
       }
+    }
+    if (stepPeak === Number.POSITIVE_INFINITY) {
+      assertFiniteSamples(channels, start, end);
+    }
+    overallSamplePeak = Math.max(overallSamplePeak, stepPeak);
 
-      const absSample = Math.abs(sample);
-      overallSamplePeak = Math.max(overallSamplePeak, absSample);
-
-      const ring = history[channelIndex];
-      const pointer = historyIndex[channelIndex];
-      ring[pointer] = sample;
-      ring[pointer + 12] = sample;
-
-      // Sliding maximum of |x| over the window. Amortised O(1): a sample at or
-      // above the stored maximum replaces it, and the window is rescanned only
-      // when the sample holding the maximum leaves it. The result is exact, not
-      // an estimate.
-      let maxMagnitude = windowMax[channelIndex];
-      let maxTap = windowMaxTap[channelIndex] + 1;
-      if (absSample >= maxMagnitude) {
-        maxMagnitude = absSample;
-        maxTap = 0;
-      } else if (maxTap > 11) {
-        maxMagnitude = 0;
-        maxTap = 0;
-        for (let tap = 0; tap < 12; tap += 1) {
-          const magnitude = Math.abs(ring[pointer + tap]);
-          if (magnitude > maxMagnitude) {
-            maxMagnitude = magnitude;
-            maxTap = tap;
+    // Exact candidate gate. No phase can exceed TRUE_PEAK_PHASE_GAIN times the
+    // largest magnitude in its twelve-sample window, so a window where that bound
+    // does not beat `stepPeak` cannot change either reported maximum. Gating on
+    // the per-bin peak (not the overall one) is what keeps the timeline values
+    // exact as well. The scan starts eleven samples early because the first
+    // windows of a bin still hold samples of the bin before it.
+    // A second, Cauchy-Schwarz gate on the window energy was measured and
+    // rejected: the per-phase L2 norms are 0.959 to 0.991, so its bound is
+    // rarely tighter than this one, and the twelve extra multiply-adds made
+    // the stage 3 to 5 percent slower on tonal and noisy ten-minute fixtures.
+    for (let channelIndex = 0; channelIndex < channels.length; channelIndex += 1) {
+      const samples = channels[channelIndex];
+      const head = heads[channelIndex];
+      let lastCandidateFrame = -1;
+      for (let frame = Math.max(0, start - 11); frame < end; frame += 1) {
+        if (Math.abs(samples[frame]) * TRUE_PEAK_PHASE_GAIN > stepPeak) {
+          lastCandidateFrame = frame + 11;
+        }
+        if (frame >= start && frame <= lastCandidateFrame) {
+          const peak = frame < 11
+            ? interpolatedPeak(head, frame + 11)
+            : interpolatedPeak(samples, frame);
+          if (peak > stepPeak) {
+            stepPeak = peak;
           }
         }
       }
-      windowMax[channelIndex] = maxMagnitude;
-      windowMaxTap[channelIndex] = maxTap;
-
-      // Exact candidate gate. `stepPeak` is never above `overallTruePeak`, and
-      // `absSample` is never above the window maximum, so a window whose bound
-      // cannot beat `stepPeak` cannot change either reported maximum. Gating on
-      // the per-bin peak (not the overall one) is what keeps the timeline
-      // values exact as well.
-      // A second, Cauchy-Schwarz gate on the window energy was measured and
-      // rejected: the per-phase L2 norms are 0.959 to 0.991, so its bound is
-      // rarely tighter than this one, and the twelve extra multiply-adds made
-      // the stage 3 to 5 percent slower on tonal and noisy ten-minute fixtures.
-      if (maxMagnitude * TRUE_PEAK_PHASE_GAIN > stepPeak) {
-        let localPeak = absSample;
-        for (let phase = 0; phase < TRUE_PEAK_FIR.length; phase += 1) {
-          let oversampled = 0;
-          for (let tap = 0; tap < 12; tap += 1) {
-            oversampled += ring[pointer + tap] * TRUE_PEAK_FIR[phase][tap];
-          }
-          localPeak = Math.max(localPeak, Math.abs(oversampled));
-        }
-
-        overallTruePeak = Math.max(overallTruePeak, localPeak);
-        stepPeak = Math.max(stepPeak, localPeak);
-      }
-
-      historyIndex[channelIndex] = pointer === 0 ? 11 : pointer - 1;
     }
+    overallTruePeak = Math.max(overallTruePeak, stepPeak);
 
-    // Push only complete 100 ms bins (matches the loudness segment grid, so the
-    // returned series length equals timeSeconds.length). This fires exactly
-    // floor(frameCount / stepSamples) times. Frames past the last boundary stay
-    // accumulated in stepPeak and are folded below (M-09).
-    if ((frame + 1) % stepSamples === 0) {
+    if (end - start === stepSamples) {
+      // Push only complete 100 ms bins (matches the loudness segment grid, so the
+      // returned series length equals timeSeconds.length). This fires exactly
+      // floor(frameCount / stepSamples) times.
       truePeakByStep.push(peakToDb(stepPeak));
-      stepPeak = 0;
+    } else if (truePeakByStep.length > 0 && stepPeak > 0) {
+      // Match libebur128 and ffmpeg at a hard-cut ending: stop at the final source
+      // sample instead of feeding zeroes through the FIR, which would measure an
+      // artificial step to silence. A partial final 100 ms bin still belongs to the
+      // programme and is folded into the last timeline point to preserve the
+      // headline/timeline maximum invariant (M-09).
+      const lastIndex = truePeakByStep.length - 1;
+      truePeakByStep[lastIndex] = Math.max(truePeakByStep[lastIndex], peakToDb(stepPeak));
     }
-  }
-
-  // Match libebur128 and ffmpeg at a hard-cut ending: stop at the final source
-  // sample instead of feeding zeroes through the FIR, which would measure an
-  // artificial step to silence. A partial final 100 ms bin still belongs to the
-  // programme and is folded into the last timeline point to preserve the
-  // headline/timeline maximum invariant.
-  if (truePeakByStep.length > 0 && stepPeak > 0) {
-    const lastIndex = truePeakByStep.length - 1;
-    truePeakByStep[lastIndex] = Math.max(truePeakByStep[lastIndex], peakToDb(stepPeak));
   }
 
   return {
@@ -633,15 +670,15 @@ export function analyzeDecodedAsset(
   const stepDurationSeconds = stepSamples / asset.sampleRate;
 
   // Weights measured on two ten-minute stereo 48 kHz fixtures. On a music-like
-  // signal the split is 76 / 24 / 0.1 (true-peak loop, loudness loop, everything
-  // else); on seeded noise at a slowly varying level it is 86 / 14 / 0.1. The
+  // signal the split is 48 / 52 / 0.1 (true-peak loop, loudness loop, everything
+  // else); on seeded noise at a slowly varying level it is 68 / 32 / 0.1. The
   // weights below are the average of the two. The gating, range, and timeline
   // passes run over the segment list rather than the frames, so their share of
   // the run is under a tenth of a percent and rounds away.
   const { samplePeakDbfs, truePeakDbtp, truePeakByStep } = calculatePeaks(
     asset,
     stepSamples,
-    onProgress ? (fraction) => onProgress(fraction * 0.8) : undefined,
+    onProgress ? (fraction) => onProgress(fraction * 0.6) : undefined,
   );
   const {
     segmentEnergies,
@@ -651,7 +688,7 @@ export function analyzeDecodedAsset(
   } = calculateSegmentEnergies(
     asset,
     stepSamples,
-    onProgress ? (fraction) => onProgress(0.8 + fraction * 0.2) : undefined,
+    onProgress ? (fraction) => onProgress(0.6 + fraction * 0.4) : undefined,
   );
   onProgress?.(1);
 

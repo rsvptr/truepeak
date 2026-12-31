@@ -1,6 +1,7 @@
 import {
   decodeAudioFileInBrowser,
   isBrowserDecodeDrainTimeout,
+  needsCompatibilityChannelOrder,
   shouldPreferBrowserDecoder,
 } from "@/audio/browser-decode";
 import {
@@ -136,13 +137,16 @@ export async function runAnalysisJob(
           activePlan?.kind === "known" || activePlan?.kind === "escalated"
             ? activePlan.sourceMetadata
             : null;
-        const browserEligible = shouldPreferBrowserDecoder(file.name, mimeType);
+        const browserEligible =
+          shouldPreferBrowserDecoder(file.name, mimeType) &&
+          !needsCompatibilityChannelOrder(plannedSourceMetadata);
         const browserFirst = resolveBrowserFirstRoute(
           currentDecodePreference,
           file.name,
           mimeType,
           activePlan?.kind === "known",
           activePlan?.kind === "known" && activePlan.trustedNative,
+          plannedSourceMetadata,
         );
         const browserReservationPeakBytes = plannedDecodedBytes != null
           ? decodePeakResidentBytes("browser", plannedDecodedBytes)
@@ -212,7 +216,7 @@ export async function runAnalysisJob(
               ...job,
               status: "failed",
               error:
-                "TruePeak could not reserve enough memory to analyze this file alongside the rest of the batch. Remove some files or retry once the batch finishes.",
+                "TruePeak couldn't get enough memory to analyze this file with the others. Wait for them to finish, then retry it.",
               progressLabel: "Failed",
               progressPercent: 1,
               finishedAtMs: Date.now(),
@@ -233,7 +237,7 @@ export async function runAnalysisJob(
             ...job,
             status: "queued",
             progressPercent: 0,
-            progressLabel: "Waiting for memory reservation",
+            progressLabel: "Waiting for other files to finish",
             error: undefined,
             startedAtMs: undefined,
             finishedAtMs: undefined,
@@ -269,11 +273,11 @@ export async function runAnalysisJob(
 
         // Every browser decode holds a window slot for the duration of the
         // decode call, so at most `capacity` untrusted decodeAudioData
-        // allocations run at once (capacity x browser peak <= aggregate cap by
-        // construction). This is orthogonal to the byte reservations: those
-        // bound retained memory, this bounds the concurrent transient decode
-        // allocation, which an under-declared header could otherwise slip past
-        // admission. The lease's abort signal is passed so a cancel/remove
+        // allocations run at once. The analyzer hook sets that capacity to the
+        // configured lane count, so the window does not bound memory by itself:
+        // the byte reservation each job was admitted under does that. An
+        // under-declared header is only caught by the check after the decode.
+        // The lease's abort signal is passed so a cancel/remove
         // while waiting leaves the FIFO queue WITHOUT leaking a slot or a
         // waiter. The slot is released in a finally AFTER the decode promise
         // settles: like waitForBrowserDecodeDrain, the un-abortable browser
@@ -300,7 +304,7 @@ export async function runAnalysisJob(
             updateJobIfRunCurrent(jobId, runToken, (job) => ({
               ...job,
               status: "decoding",
-              progressLabel: "Waiting for a browser decode slot",
+              progressLabel: "Waiting for other files to finish",
             }));
           }
           const releaseSlot = await browserDecodeWindow.acquire(
@@ -370,13 +374,11 @@ export async function runAnalysisJob(
           // fallback below, so a failed browser attempt never keeps a slot from
           // the compatibility route. Post-decode validateDecodedAssetForLease
           // trues up the actual peak and escalates only if the decode exceeded
-          // its plan.
+          // what the lease holds by then.
           try {
             decoded = await decodeInBrowserWindow(
               undefined,
-              currentDecodePreference === "browser-first"
-                ? "Using browser decoder preference"
-                : "Trying browser decoder first",
+              "Decoding in the browser",
               0.16,
             );
             decodedByBrowser = true;
@@ -410,7 +412,7 @@ export async function runAnalysisJob(
               ...job,
               status: "decoding",
               progressPercent: 0.46,
-              progressLabel: "Escalating to compatibility decoder",
+              progressLabel: "Trying another decoder",
             }));
 
             try {
@@ -493,7 +495,7 @@ export async function runAnalysisJob(
             try {
               decoded = await decodeInBrowserWindow(
                 primaryMessage,
-                "Trying browser decoder fallback",
+                "Decoding in the browser",
                 0.78,
               );
               decodedByBrowser = true;
@@ -530,7 +532,7 @@ export async function runAnalysisJob(
           );
         } catch (error) {
           // A header that lied about its footprint makes the decode exceed its
-          // plan; validateDecodedAssetForLease escalates to the conservative
+          // reservation; validateDecodedAssetForLease escalates to the conservative
           // exclusive posture. If that escalation hits contention, requeue the
           // job pinned to the route that just decoded so it re-runs alone once
           // the batch drains (the decoded buffers are discarded and re-decoded).
@@ -557,7 +559,7 @@ export async function runAnalysisJob(
           progressLabel:
             currentAnalysisMode === "measure-only"
               ? "Measuring loudness, peaks, and dynamics"
-              : "Analyzing loudness history",
+              : "Measuring loudness",
         }));
         const targetForJob =
           currentAnalysisMode === "targeted"
@@ -611,7 +613,6 @@ export async function runAnalysisJob(
             ? "Analysis stopped because the local worker failed. Retry this file. If it fails again, reload the page."
             : normalizeDecodeFailure(
                 rawMessage,
-                currentDecodePreference,
                 details.code,
                 decodeBudgetRef.current,
               );

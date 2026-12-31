@@ -1,10 +1,12 @@
 "use client";
 
-import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { usePathname } from "next/navigation";
 import {
   normalizeWorkspaceRoute,
   parseWorkspaceRoute,
+  readWorkspaceEntry,
+  writeWorkspaceEntry,
   type CompareFilter,
   type CompareSort,
   type CompareView,
@@ -34,7 +36,9 @@ export interface UseWorkspaceRouteOptions {
 const ROUTE_CHANGE_EVENT = "truepeak:route-change";
 
 function readLocationSearch() {
-  return typeof window === "undefined" ? "" : window.location.search;
+  return typeof window === "undefined"
+    ? ""
+    : readWorkspaceEntry(window.location.search, window.history.state).toString();
 }
 
 function subscribeLocationSearch(listener: () => void) {
@@ -74,7 +78,6 @@ export function useWorkspaceRoute({
     [persistedAnalysisMode, preferredUiMode, searchParams],
   );
   const [queueSearchDraft, setQueueSearchDraft] = useState(route.searchQuery);
-  const deferredSearchQuery = useDeferredValue(queueSearchDraft.trim().toLowerCase());
   const lastWrittenSearchRef = useRef(route.searchQuery);
   // Setters that only read route fields when called use these refs, so they
   // stay stable across route changes instead of re-creating every consumer.
@@ -89,7 +92,8 @@ export function useWorkspaceRoute({
     updates: WorkspaceRouteUpdates,
     options?: { history?: "push" | "replace" },
   ) => {
-    const nextParams = new URLSearchParams(window.location.search);
+    const currentSearch = readLocationSearch();
+    const nextParams = new URLSearchParams(currentSearch);
     Object.entries(updates).forEach(([key, value]) => {
       if (value == null || value === "") {
         nextParams.delete(key);
@@ -98,20 +102,28 @@ export function useWorkspaceRoute({
       }
     });
 
-    const nextQuery = nextParams.toString();
-    const nextSearch = nextQuery ? `?${nextQuery}` : "";
-    if (nextSearch === window.location.search) {
+    const { query, state } = writeWorkspaceEntry(nextParams);
+    if (query === window.location.search && nextParams.toString() === currentSearch) {
       return;
     }
 
-    const nextUrl = `${pathname}${nextSearch}`;
+    const nextUrl = `${pathname}${query}`;
     if (options?.history === "push") {
-      window.history.pushState(null, "", nextUrl);
+      window.history.pushState(state, "", nextUrl);
     } else {
-      window.history.replaceState(null, "", nextUrl);
+      window.history.replaceState(state, "", nextUrl);
     }
     publishLocationSearch();
   }, [pathname]);
+
+  // An old link has the search text in its address. Any write moves it out. The
+  // text arrives after hydration, when the Next.js router has patched the history
+  // API: an entry written before that lacks its marker, and Back would reload.
+  useEffect(() => {
+    if (route.searchQuery && new URLSearchParams(window.location.search).has("search")) {
+      updateWorkspaceRoute({});
+    }
+  }, [route.searchQuery, updateWorkspaceRoute]);
 
   useEffect(() => {
     if (route.searchQuery === lastWrittenSearchRef.current) {
@@ -249,7 +261,6 @@ export function useWorkspaceRoute({
 
   return useMemo(() => ({
     ...route,
-    deferredSearchQuery,
     queueSearchDraft,
     resetQueueView,
     setAnalysisMode,
@@ -267,7 +278,6 @@ export function useWorkspaceRoute({
     setWorkspaceTab,
     updateWorkspaceRoute,
   }), [
-    deferredSearchQuery,
     queueSearchDraft,
     resetQueueView,
     route,

@@ -8,7 +8,7 @@ export const TARGET_PRESETS: TargetPreset[] = [
     evidence: "inferred",
     sourceLabel: "Cross-platform house preset",
     referenceNote:
-      "Use this when you do not have service-specific delivery notes. It follows the common streaming convention around -14 LUFS with a -1 dBTP ceiling.",
+      "Use this when you do not have service-specific delivery notes. It follows the common streaming convention around -14 LUFS with a -1 dBTP true peak limit.",
     highlights: ["Music uploads", "General streaming", "Safe default"],
     loudnessTargetLufs: -14,
     truePeakCeilingDbtp: -1,
@@ -117,16 +117,16 @@ export const TARGET_PRESETS: TargetPreset[] = [
     label: "HiFi Dynamic",
     category: "hifi",
     evidence: "inferred",
-    sourceLabel: "Qobuz / TIDAL HiFi listening",
-    referenceUrl: "https://help.qobuz.com/en/articles/10127-the-qobuz-experience",
+    // No link: "View TruePeak listening preset" would have opened a Qobuz page.
+    sourceLabel: "TruePeak listening preset",
     referenceNote:
-      "Qobuz describes HiFi/HD listening and TIDAL documents lossless FLAC and HiRes FLAC tiers, but neither service publishes a loudness target. This is an app-side listening preset rather than a platform requirement.",
+      "Qobuz describes HiFi/HD listening and TIDAL documents lossless FLAC and HiRes FLAC tiers, but neither service publishes a loudness target. TruePeak chose these values.",
     highlights: ["Lossless playback", "Album dynamics", "Inference, not mandate"],
     loudnessTargetLufs: -18,
     truePeakCeilingDbtp: -1,
     toleranceLufs: 1.5,
     policy: "protect-true-peak",
-    description: "Lower, more open preset for lossless listening where headroom matters more than level.",
+    description: "A quieter target for lossless releases with a wide dynamic range.",
   },
 ];
 
@@ -193,6 +193,8 @@ export interface TargetDraft {
   customTruePeak: string;
   /** Tolerance window (LU); resolved for every preset. */
   toleranceLufs: string;
+  /** Custom's own tolerance, set aside while a published preset is selected. */
+  customTolerance?: string;
   /** Manual gain policy; only resolved when `presetId` is custom. */
   policy: GainPolicy;
 }
@@ -234,6 +236,8 @@ export interface StoredTargetSettings {
   customTargetLufs: string;
   customTruePeak: string;
   targetTolerance: string;
+  /** Absent in settings saved before the custom tolerance was kept on its own. */
+  customTolerance?: string;
   customPolicy: GainPolicy;
 }
 
@@ -310,13 +314,13 @@ export const GAIN_POLICIES: readonly GainPolicyDefinition[] = [
     value: "protect-true-peak",
     label: "Respect peak limit",
     describeConsequence: ({ loudnessTargetLufs, truePeakCeilingDbtp }) =>
-      `Caps suggested gain at ${dbtpLabel(truePeakCeilingDbtp)}. Loudness may remain below ${lufsLabel(loudnessTargetLufs)}.`,
+      `Suggested gain stops where true peak would reach ${dbtpLabel(truePeakCeilingDbtp)}. The file may stay quieter than ${lufsLabel(loudnessTargetLufs)}.`,
   },
   {
     value: "loudness-first",
     label: "Reach loudness target",
     describeConsequence: ({ loudnessTargetLufs, truePeakCeilingDbtp }) =>
-      `Applies the full gain needed for ${lufsLabel(loudnessTargetLufs)}. Projected true peak may exceed ${dbtpLabel(truePeakCeilingDbtp)}.`,
+      `Suggested gain always reaches ${lufsLabel(loudnessTargetLufs)}, even if that pushes true peak over ${dbtpLabel(truePeakCeilingDbtp)}.`,
   },
 ];
 
@@ -337,7 +341,7 @@ export function describeGainPolicy(policy: GainPolicy, values: GainPolicyConsequ
 function validateTolerance(value: string): string | undefined {
   const parsed = parseTargetNumber(value);
   if (parsed == null) {
-    return "Enter a tolerance in LU.";
+    return `Enter a tolerance above ${TOLERANCE_RANGE.min} and up to ${TOLERANCE_RANGE.max} LU.`;
   }
   if (parsed <= TOLERANCE_RANGE.min) {
     return `Enter a tolerance greater than ${TOLERANCE_RANGE.min} LU.`;
@@ -351,7 +355,7 @@ function validateTolerance(value: string): string | undefined {
 function validateLoudnessTarget(value: string): string | undefined {
   const parsed = parseTargetNumber(value);
   if (parsed == null) {
-    return "Enter a numeric LUFS target.";
+    return `Enter a loudness target between ${LOUDNESS_TARGET_RANGE.min} and ${LOUDNESS_TARGET_RANGE.max} LUFS.`;
   }
   if (!withinRange(parsed, LOUDNESS_TARGET_RANGE)) {
     return `Enter a target between ${LOUDNESS_TARGET_RANGE.min} and ${LOUDNESS_TARGET_RANGE.max} LUFS.`;
@@ -362,10 +366,10 @@ function validateLoudnessTarget(value: string): string | undefined {
 function validateTruePeak(value: string): string | undefined {
   const parsed = parseTargetNumber(value);
   if (parsed == null) {
-    return "Enter a numeric dBTP ceiling.";
+    return `Enter a true peak limit between ${TRUE_PEAK_LIMIT_RANGE.min} and +${TRUE_PEAK_LIMIT_RANGE.max} dBTP.`;
   }
   if (!withinRange(parsed, TRUE_PEAK_LIMIT_RANGE)) {
-    return `Enter a ceiling between ${TRUE_PEAK_LIMIT_RANGE.min} and +${TRUE_PEAK_LIMIT_RANGE.max} dBTP.`;
+    return `Enter a true peak limit between ${TRUE_PEAK_LIMIT_RANGE.min} and +${TRUE_PEAK_LIMIT_RANGE.max} dBTP.`;
   }
   return undefined;
 }
@@ -383,7 +387,7 @@ function buildCustomTarget(
     evidence: "custom",
     sourceLabel: "Manual target",
     referenceNote:
-      "Use this when you already have a client, label, or distributor specification that is not covered by the preset library.",
+      "For a client, label, or distributor spec that isn't in the list.",
     highlights: ["Manual spec", "Session-specific", "User-defined"],
     loudnessTargetLufs,
     truePeakCeilingDbtp,
@@ -391,7 +395,7 @@ function buildCustomTarget(
     policy,
     description:
       policy === "protect-true-peak"
-        ? "Manual target that holds the true peak ceiling when planning normalization gain."
+        ? "Manual target that holds the true peak limit when planning normalization gain."
         : "Manual target that prioritizes hitting loudness even if headroom is exceeded.",
   };
 }
@@ -487,6 +491,7 @@ export function draftFromStoredSettings(stored: StoredTargetSettings): TargetDra
     customTargetLufs: stored.customTargetLufs,
     customTruePeak: stored.customTruePeak,
     toleranceLufs: stored.targetTolerance,
+    customTolerance: stored.customTolerance,
     policy: stored.customPolicy,
   };
 }
@@ -512,6 +517,7 @@ export function serializeCommittedDraft(committed: TargetDraft): StoredTargetSet
     customTargetLufs: committed.customTargetLufs,
     customTruePeak: committed.customTruePeak,
     targetTolerance: committed.toleranceLufs,
+    customTolerance: committed.customTolerance,
     customPolicy: committed.policy,
   };
 }
@@ -525,6 +531,10 @@ export function updateDraft(state: TargetWorkspaceState, patch: Partial<TargetDr
   return { ...state, draft: { ...state.draft, ...patch } };
 }
 
+function customToleranceOf(draft: TargetDraft): string | undefined {
+  return draft.presetId === CUSTOM_PRESET_ID ? draft.toleranceLufs : draft.customTolerance;
+}
+
 /**
  * Select a preset.
  * - Published preset: atomically loads all its values (including tolerance) and
@@ -532,11 +542,20 @@ export function updateDraft(state: TargetWorkspaceState, patch: Partial<TargetDr
  *   (UX-001).
  * - Custom: switches the draft to the manual editor without committing; the
  *   user applies the draft explicitly (UX-004). The active target is unchanged.
+ *   The tolerance field is shared, so leaving Custom sets its tolerance aside
+ *   and coming back restores it.
  * Unknown ids are ignored.
  */
 export function selectPreset(state: TargetWorkspaceState, presetId: string): TargetWorkspaceState {
   if (presetId === CUSTOM_PRESET_ID) {
-    return { ...state, draft: { ...state.draft, presetId: CUSTOM_PRESET_ID } };
+    return {
+      ...state,
+      draft: {
+        ...state.draft,
+        presetId: CUSTOM_PRESET_ID,
+        toleranceLufs: customToleranceOf(state.draft) ?? state.draft.toleranceLufs,
+      },
+    };
   }
   const base = TARGET_PRESETS.find((preset) => preset.id === presetId);
   if (!base) {
@@ -546,6 +565,7 @@ export function selectPreset(state: TargetWorkspaceState, presetId: string): Tar
     ...state.draft,
     presetId: base.id,
     toleranceLufs: formatDraftNumber(base.toleranceLufs),
+    customTolerance: customToleranceOf(state.draft),
   };
   return { draft: committedDraft, committed: { ...committedDraft } };
 }
@@ -619,9 +639,20 @@ export function isDraftDirty(state: TargetWorkspaceState): boolean {
  * (UX-004). Null when the draft is valid.
  */
 export function draftStatusMessage(state: TargetWorkspaceState): string | null {
-  if (resolveDraftTarget(state.draft).isValid) {
+  const resolved = resolveDraftTarget(state.draft);
+  if (resolved.isValid) {
     return null;
   }
-  return `Draft has errors; ${resolveActiveTarget(state.committed).label} remains active.`;
+  const problems = Object.keys(resolved.errors).length === 1 ? "this is" : "these are";
+  return `${resolveActiveTarget(state.committed).label} stays active until ${problems} fixed.`;
 }
 
+/** What changed when a new target took effect, and for how many results. */
+export function describeTargetChange(target: TargetPreset, resultCount: number): string {
+  const name = target.id === CUSTOM_PRESET_ID ? "your custom target" : target.label;
+  const using = `Now using ${name}.`;
+  if (!resultCount) {
+    return using;
+  }
+  return `${using} ${resultCount.toLocaleString("en-GB")} ${resultCount === 1 ? "result" : "results"} updated.`;
+}

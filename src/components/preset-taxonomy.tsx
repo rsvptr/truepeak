@@ -65,9 +65,9 @@ export const PRESET_PURPOSE_LABEL: Record<PresetPurpose, string> = {
 };
 
 export const PRESET_PURPOSE_BLURB: Record<PresetPurpose, string> = {
-  delivery: "Published delivery requirements for broadcast and podcast.",
-  playback: "How platforms normalize playback. References, not delivery targets.",
-  recommendation: "TruePeak house references where no platform target is published.",
+  delivery: "Published delivery guidance for broadcast and podcasts.",
+  playback: "How platforms play tracks back.",
+  recommendation: "Targets chosen by TruePeak, not by a platform.",
   custom: "Enter your own loudness target and true peak limit.",
 };
 
@@ -113,9 +113,8 @@ export function provenanceToneClass(evidence: TargetPreset["evidence"]): string 
 /** Short marker for playback-reference rows. */
 export const PLAYBACK_REFERENCE_TAG = "Playback reference";
 /** Full clarifying line for the detail pane. */
-export const PLAYBACK_REFERENCE_NOTE = "Playback reference, not a delivery spec";
 export const PLAYBACK_REFERENCE_DETAIL =
-  "These values describe how the platform plays back audio, not a mastering or delivery requirement.";
+  "This is how the platform plays tracks back. You don't have to deliver at this level.";
 
 // ---------------------------------------------------------------------------
 // Whole-number formatting for preset definitions (UX-030)

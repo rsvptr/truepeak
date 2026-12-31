@@ -7,6 +7,8 @@ register("./alias-loader.mjs", import.meta.url);
 const {
   normalizeWorkspaceRoute,
   parseWorkspaceRoute,
+  readWorkspaceEntry,
+  writeWorkspaceEntry,
 } = await import("../../src/lib/workspace-route.ts");
 
 /** @typedef {import("../../src/lib/workspace-route.ts").WorkspaceRouteDefaults} WorkspaceRouteDefaults */
@@ -43,6 +45,7 @@ function normalize(search, options = {}) {
     completedJobIds: options.completedJobIds ?? new Set(),
     historyEnabled: options.historyEnabled ?? true,
     jobIds: options.jobIds ?? new Set(),
+    resolvedReferenceId: options.resolvedReferenceId ?? null,
     resolvedSelectedJobId: options.resolvedSelectedJobId ?? null,
     restoreSettled: options.restoreSettled ?? true,
     selectedJobAvailable: options.selectedJobAvailable ?? false,
@@ -122,7 +125,41 @@ check(
 );
 
 check(
+  "a reference follows a restored row to the file that took its place",
+  normalize("screen=session&ui=advanced&tab=compare&reference=old", {
+    completedJobIds: new Set(["new"]),
+    resolvedReferenceId: "new",
+  }),
+  { reference: "new" },
+);
+
+check(
   "reference=none is removed from the canonical URL",
   normalize("screen=session&ui=advanced&reference=none"),
   { reference: null },
+);
+
+const entry = writeWorkspaceEntry(new URLSearchParams("screen=session&search=Client+Name&sort=name"));
+check("the address never holds the search text", entry.query, "?screen=session&sort=name");
+check("the history entry gives the search text back", readWorkspaceEntry(entry.query, entry.state).get("search"), "Client Name");
+check("an entry without search text keeps nothing", writeWorkspaceEntry(new URLSearchParams("search=")), { query: "", state: null });
+check(
+  "an old link still sets the search text",
+  parseWorkspaceRoute(readWorkspaceEntry("?screen=session&search=kick", null), {
+    persistedAnalysisMode: "targeted",
+    preferredUiMode: "advanced",
+  }).searchQuery,
+  "kick",
+);
+
+for (const filter of ["active", "complete", "issues", "attention"]) {
+  check(`filter=${filter} is kept`, route(`screen=session&filter=${filter}`).queueFilter, filter);
+}
+check(
+  "measure-only keeps the attention filter, for incomplete and unmeasurable files",
+  {
+    filter: route("screen=session&analysis=measure-only&filter=attention").queueFilter,
+    updates: normalize("screen=session&ui=advanced&analysis=measure-only&filter=attention"),
+  },
+  { filter: "attention", updates: {} },
 );
